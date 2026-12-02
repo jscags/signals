@@ -1,8 +1,8 @@
 {
- "built": "2026-12-01T12:00",
- "through": "2026-11-30",
+ "built": "2026-12-02T18:23",
+ "through": "2026-12-01",
  "n": 69,
- "open": 8,
+ "open": 7,
  "unpriced": 0,
  "categories": [
   {
@@ -32,10 +32,10 @@
   {
    "category": "risk",
    "label": "Flagged risks",
-   "rate": 0.7142857142857143,
-   "graded": 7,
+   "rate": 0.625,
+   "graded": 8,
    "hits": 5,
-   "misses": 2
+   "misses": 3
   },
   {
    "category": "ticker",
@@ -70,11 +70,6 @@
  },
  "next_open": [
   {
-   "by": "2026-12-01",
-   "ticker": "NVDA",
-   "say": "Risk: Nvidia's Dec 1 House committee appearances"
-  },
-  {
    "by": "2026-12-07",
    "ticker": "-",
    "say": "Done with catalysts until Fed nerves around Dec 7; the worst is over"
@@ -83,6 +78,11 @@
    "by": "2026-12-07",
    "ticker": "ANT",
    "say": "ANT bottom is in; 77.74 keeps holding"
+  },
+  {
+   "by": "2026-12-07",
+   "ticker": "-",
+   "say": "If ANT holds its bottom, AVGO's bottom is in"
   }
  ]
 }
