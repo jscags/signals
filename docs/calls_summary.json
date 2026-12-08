@@ -1,8 +1,8 @@
 {
- "built": "2026-12-05T04:35",
- "through": "2026-12-04",
+ "built": "2026-12-08T08:24",
+ "through": "2026-12-07",
  "n": 69,
- "open": 7,
+ "open": 6,
  "unpriced": 0,
  "categories": [
   {
@@ -40,9 +40,9 @@
   {
    "category": "ticker",
    "label": "Single-name calls",
-   "rate": 0.78125,
-   "graded": 16,
-   "hits": 12,
+   "rate": 0.7941176470588235,
+   "graded": 17,
+   "hits": 13,
    "misses": 3
   },
   {
@@ -76,13 +76,13 @@
   },
   {
    "by": "2026-12-07",
-   "ticker": "ANT",
-   "say": "ANT bottom is in; 77.74 keeps holding"
-  },
-  {
-   "by": "2026-12-07",
    "ticker": "-",
    "say": "If ANT holds its bottom, AVGO's bottom is in"
+  },
+  {
+   "by": "2026-12-31",
+   "ticker": "NVDA",
+   "say": "NVDA probably crawls back to 200 by year end"
   }
  ]
 }
