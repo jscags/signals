@@ -912,7 +912,13 @@ def write_merged(conn, path="docs/index.html", clouds=wheel.CLOUDS,
     panels = {"dips": render_dips(conn),
               "slider": render_slider(conn),
               "theses": render_theses(conn),
-              "findings": render_findings()}
+              "findings": render_findings(),
+              # The call ledger arrived on main while this guard lived on a
+              # branch, so it was being interpolated straight into the
+              # template and was the one panel nothing checked. It renders
+              # from a file another workflow commits, which is exactly the
+              # kind of panel that can quietly come back empty.
+              "calls": render_calls()}
 
     doc = f"""<!doctype html>
 <html lang="en"><head>
@@ -929,7 +935,7 @@ def write_merged(conn, path="docs/index.html", clouds=wheel.CLOUDS,
 <h1>Signals</h1>
 <p class="meta">{n_set} of {len(rows)} set up &nbsp;·&nbsp; {body["n_moves"]} transition{"" if body["n_moves"] == 1 else "s"} &nbsp;·&nbsp; {body["n_issuers"]:,} issuers tracked &nbsp;·&nbsp; built {datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
 {ed.render_gauges(conn)}
-{render_calls()}
+{panels["calls"]}
 <p class="w-note"><b>Leveraged ETFs, steps 1–3, 8 and 9 only.</b> No strike
 and no premium appear here: the price feed's free tier refuses a live
 options chain. These funds also reset leverage daily and can fail to recover
@@ -1117,7 +1123,7 @@ def selftest():
     # -- the merged page really does carry both late additions -----------
     src = open(__file__).read()
     merged_body = src.split("def write_merged")[1]
-    for name in ("dips", "slider", "theses", "findings"):
+    for name in ("dips", "slider", "theses", "findings", "calls"):
         ok(f"write_merged places the {name} panel",
            f'{{panels["{name}"]}}' in merged_body)
 
