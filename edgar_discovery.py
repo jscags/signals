@@ -2449,15 +2449,24 @@ def run_day(conn, day, tickers, limit=None):
     started = datetime.utcnow().isoformat(timespec="seconds")
     try:
         body = fetch(index_url(day))
-    except RuntimeError:
+    except RuntimeError as exc:
         # The SEC answers 403, not 404, for a daily index that has not been
         # published yet. One day being early is not a reason to abandon the
         # days already collected -- and letting it raise did exactly that,
         # discarding two good days' work before the caller could store it.
         # main() still exits non-zero when EVERY day is refused, which is what
         # an actually blocked client looks like.
+        #
+        # The REASON is printed, not summarised away. _fetch_once already
+        # distinguishes a 403 (with the User-Agent that was rejected) from a
+        # 5xx from a transport failure, and this used to catch all of that
+        # and print one line reading "not published yet, refused, or
+        # unreachable" -- three different diagnoses, only one of which can be
+        # true, with no way to tell which. Three days of failing runs said
+        # exactly nothing about why.
+        reason = " ".join(str(exc).split())
         log_run(conn, day, "index_unavailable", 0, 0, started)
-        print(f"{day}  index unavailable — not published yet, refused, or unreachable")
+        print(f"{day}  index unavailable — {reason}")
         return "unavailable"
 
     if body is None:
@@ -3469,6 +3478,39 @@ def selftest_gauges():
     ok("and a failed refresh is not ALSO called a lagging source -- "
        "they are different sentences",
        "g-lag" not in tile("2026-10-20", stale=True))
+
+    # -- a failed index says WHICH failure, not a list of possibilities ---
+    # Three days of failing runs printed "not published yet, refused, or
+    # unreachable" and said nothing about which. The distinction is already
+    # computed in _fetch_once; it was being summarised away one frame up.
+    import sqlite3 as _sq, datetime as _dt, io as _io, contextlib as _ctx
+    _c = _sq.connect(":memory:")
+    _c.executescript(
+        "CREATE TABLE run_log (run_date TEXT, source TEXT, status TEXT,"
+        " n_docs INT, n_events INT, started_at TEXT, finished_at TEXT,"
+        " n_candidates INT, n_skipped INT, n_refused INT,"
+        " PRIMARY KEY (run_date, source));")
+    _real = globals()["fetch"]
+    try:
+        for raised, want in (
+                (FetchError("SEC returned 403 for u\nCurrent value: 'ua'"),
+                 "403"),
+                (FetchError("could not reach u: timed out"), "timed out"),
+                (FetchError("SEC returned 503 for u"), "503")):
+            globals()["fetch"] = (
+                lambda *a, _e=raised, **k: (_ for _ in ()).throw(_e))
+            buf = _io.StringIO()
+            with _ctx.redirect_stdout(buf):
+                outcome = run_day(_c, _dt.date(2026, 12, 10), [], limit=1)
+            printed = buf.getvalue()
+            ok(f"a failing index reports {want}, not a list of maybes",
+               want in printed)
+            ok("and still returns 'unavailable' so good days survive",
+               outcome == "unavailable")
+        ok("the generic three-way phrasing is gone",
+           "not published yet, refused, or unreachable" not in buf.getvalue())
+    finally:
+        globals()["fetch"] = _real
 
     # -- the freshness the probe reports ----------------------------------
     ok("the newest ISO date in a payload wins",
