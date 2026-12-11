@@ -62,7 +62,9 @@ CREATE TABLE IF NOT EXISTS wheel_state (
     ticker      TEXT PRIMARY KEY,
     as_of       TEXT,
     close       REAL,
-    move_pct    REAL,
+    open_price  REAL,         -- same session's open; NULL when the feed has none
+    intraday_pct REAL,        -- close against THAT open, not the previous close
+    move_pct    REAL,         -- close against the PREVIOUS close: the red-day rule
     clouds_green INTEGER,      -- NULL means not judgeable, not "no"
     qualifies   INTEGER,
     why         TEXT,
@@ -124,6 +126,22 @@ WHEEL_CSS = """
 """
 
 
+def migrate_wheel_state(conn):
+    """Add the open/intraday columns to a table that predates them.
+
+    CREATE TABLE IF NOT EXISTS does nothing to a table that already exists,
+    so without this an older database keeps the old shape and every write
+    below fails on the new column names. Adding columns is cheap and the
+    existing rows simply carry NULL until the next refresh, which is the
+    honest value: we did not record the open for those sessions.
+    """
+    have = {r[1] for r in conn.execute("PRAGMA table_info(wheel_state)")}
+    for column, decl in (("open_price", "REAL"), ("intraday_pct", "REAL")):
+        if column not in have:
+            conn.execute(f"ALTER TABLE wheel_state ADD COLUMN {column} {decl}")
+    conn.commit()
+
+
 def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=wheel.DROP_PCT,
                   price_db=None):
     """Recompute each ticker's verdict from fresh prices. Returns the rows.
@@ -133,6 +151,7 @@ def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=wheel.DROP_PCT,
     different statements and only one of them is true.
     """
     conn.executescript(SCHEMA)
+    migrate_wheel_state(conn)
     prices = market_data.connect(price_db)
     fetched, cached, failed = market_data.refresh(prices, list(tickers))
     print(f"prices: {fetched} fetched, {cached} cached, {failed} failed")
@@ -140,33 +159,38 @@ def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=wheel.DROP_PCT,
     out = []
     for ticker in tickers:
         bars = wheel.load_bars(prices, ticker)
+        now = datetime.now().isoformat(timespec="seconds")
         if not bars:
-            row = (ticker, None, None, None, None, 0,
-                   "no price data", 0, None, 0, 0, "NO PRICE DATA",
-                   datetime.now().isoformat(timespec="seconds"))
+            row = {"ticker": ticker, "as_of": None, "close": None,
+                   "open_price": None, "intraday_pct": None, "move_pct": None,
+                   "clouds_green": None, "qualifies": 0,
+                   "why": "no price data", "green_streak": 0,
+                   "last_qualified": None, "qualified_count": 0,
+                   "sessions": 0, "status": "NO PRICE DATA",
+                   "updated_at": now}
         else:
             state = wheel.latest_state(bars, clouds, drop_pct)
-            row = (ticker, state["day"], state["close"], state["move"],
-                   None if state["clouds_green"] is None
+            row = {"ticker": ticker, "as_of": state["day"],
+                   "close": state["close"], "open_price": state["open"],
+                   "intraday_pct": state["intraday"], "move_pct": state["move"],
+                   "clouds_green": None if state["clouds_green"] is None
                    else int(state["clouds_green"]),
-                   int(state["qualifies"]), state["why"],
-                   state["green_streak"], state["last_qualified"],
-                   state["qualified_count"], len(bars), "OK",
-                   datetime.now().isoformat(timespec="seconds"))
+                   "qualifies": int(state["qualifies"]), "why": state["why"],
+                   "green_streak": state["green_streak"],
+                   "last_qualified": state["last_qualified"],
+                   "qualified_count": state["qualified_count"],
+                   "sessions": len(bars), "status": "OK", "updated_at": now}
+        # Keyed, not positional. The row carried thirteen bare values in a
+        # fixed order and had to line up with the INSERT, the SELECTs and
+        # the card's unpacking; adding a column to that is how an off-by-one
+        # gets in, and every field here is a number someone reads.
+        cols = list(row)
         conn.execute(
-            "INSERT INTO wheel_state (ticker, as_of, close, move_pct,"
-            " clouds_green, qualifies, why, green_streak, last_qualified,"
-            " qualified_count, sessions, status, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(ticker) DO UPDATE SET as_of=excluded.as_of,"
-            " close=excluded.close, move_pct=excluded.move_pct,"
-            " clouds_green=excluded.clouds_green,"
-            " qualifies=excluded.qualifies, why=excluded.why,"
-            " green_streak=excluded.green_streak,"
-            " last_qualified=excluded.last_qualified,"
-            " qualified_count=excluded.qualified_count,"
-            " sessions=excluded.sessions, status=excluded.status,"
-            " updated_at=excluded.updated_at", row)
+            f"INSERT INTO wheel_state ({', '.join(cols)})"
+            f" VALUES ({', '.join(':' + c for c in cols)})"
+            f" ON CONFLICT(ticker) DO UPDATE SET "
+            + ", ".join(f"{c}=excluded.{c}" for c in cols if c != "ticker"),
+            row)
         out.append(row)
     conn.commit()
     return out
@@ -768,18 +792,34 @@ def render_slider(conn):
 
 
 def render_card(row):
-    """One ticker. The reason always travels with the verdict."""
-    (ticker, as_of, close, move, green, qualifies, why, streak,
-     last_q, n_q, sessions, status, _) = row
+    """One ticker. The reason always travels with the verdict.
+
+    Takes a mapping keyed by column name, not a positional tuple: the card
+    reads a dozen fields and lining them up by position meant any new column
+    shifted every value after it onto the wrong label, silently.
+    """
+    g = row.__getitem__ if hasattr(row, "keys") else row.get
+    ticker, status = g("ticker"), g("status")
     if status != "OK":
         return (f'<div class="w-card"><div class="w-tick">'
                 f'{ed.html.escape(ticker)}</div>'
                 f'<div class="w-verdict"><b>no data</b></div>'
                 f'<div class="w-why">{ed.html.escape(status)} — this is not '
                 f'the same as "not set up"</div></div>')
+    close, move, green = g("close"), g("move_pct"), g("clouds_green")
+    qualifies, why, streak = g("qualifies"), g("why"), g("green_streak")
+    last_q, n_q, sessions = (g("last_qualified"), g("qualified_count"),
+                             g("sessions"))
+    opened, intra = g("open_price"), g("intraday_pct")
     verdict = "SET UP" if qualifies else "waiting"
     cls = "w-card set" if qualifies else "w-card"
     rows = [("close", f"${close:,.2f}" if close else "—"),
+            ("open", f"${opened:,.2f}" if opened else "—"),
+            # Close against THAT session's open. Labelled "vs open" rather
+            # than folded in beside "last session", which is close against
+            # the PREVIOUS close and is the measure the red-day rule uses.
+            # On a gap day the two disagree and both are correct.
+            ("vs open", f"{intra:+.2f}%" if intra is not None else "—"),
             ("last session", f"{move:+.2f}%" if move is not None else "—"),
             ("clouds", "green" if green else
              ("red" if green == 0 else "not judgeable")),
@@ -798,10 +838,9 @@ def render_card(row):
 
 def write_page(conn, path="docs/wheel.html", clouds=wheel.CLOUDS,
                drop_pct=wheel.DROP_PCT):
+    migrate_wheel_state(conn)
     rows = conn.execute(
-        "SELECT ticker, as_of, close, move_pct, clouds_green, qualifies, why,"
-        " green_streak, last_qualified, qualified_count, sessions, status,"
-        " updated_at FROM wheel_state"
+        "SELECT * FROM wheel_state"
         # No-data last: it is not a verdict, and ranking it above a real
         # "waiting" puts the least informative card in the best seat.
         " ORDER BY qualifies DESC, (status = 'OK') DESC, ticker"
@@ -809,8 +848,8 @@ def write_page(conn, path="docs/wheel.html", clouds=wheel.CLOUDS,
     if not rows:
         raise SystemExit("no wheel_state rows -- refresh first")
 
-    cards = "".join(render_card(tuple(r)) for r in rows)
-    n_set = sum(1 for r in rows if r[11] == "OK" and r[5])
+    cards = "".join(render_card(r) for r in rows)
+    n_set = sum(1 for r in rows if r["status"] == "OK" and r["qualifies"])
     gauges = ed.render_gauges(conn)
     findings = render_findings()
     dip_panel = render_dips(conn)
@@ -890,14 +929,13 @@ def write_merged(conn, path="docs/index.html", clouds=wheel.CLOUDS,
     that call fails the merge fails loudly, which is better than publishing
     a page that silently lost half its content.
     """
+    migrate_wheel_state(conn)
     rows = conn.execute(
-        "SELECT ticker, as_of, close, move_pct, clouds_green, qualifies, why,"
-        " green_streak, last_qualified, qualified_count, sessions, status,"
-        " updated_at FROM wheel_state"
+        "SELECT * FROM wheel_state"
         " ORDER BY qualifies DESC, (status = 'OK') DESC, ticker"
     ).fetchall()
-    cards = "".join(render_card(tuple(r)) for r in rows)
-    n_set = sum(1 for r in rows if r[11] == "OK" and r[5])
+    cards = "".join(render_card(r) for r in rows)
+    n_set = sum(1 for r in rows if r["status"] == "OK" and r["qualifies"])
     body = ed.write_html(conn, window_days=window_days, cap=cap,
                          body_only=True)
     cloud_text = ", ".join(f"{f}/{s}" for f, s in clouds)
@@ -1058,6 +1096,55 @@ def selftest():
        "STALE" in panel and "never evaluated" in panel)
     ok("and does not quietly report them as dormant",
        panel.count(">DORMANT<") == 0)
+
+    # -- the card shows close against the open, beside close vs previous --
+    base = {"ticker": "T", "as_of": "2026-12-11", "close": 96.0,
+            "open_price": 90.0, "intraday_pct": 6.6667, "move_pct": -4.0,
+            "clouds_green": 1, "qualifies": 0, "why": "w", "green_streak": 3,
+            "last_qualified": None, "qualified_count": 1, "sessions": 100,
+            "status": "OK", "updated_at": "now"}
+    card = render_card(base)
+    ok("the open is on the card", "$90.00" in card)
+    ok("and the close still is", "$96.00" in card)
+    ok("vs open is labelled as its own row", "vs open" in card)
+    ok("and carries the intraday move", "+6.67%" in card)
+    ok("close against the previous close is still there and still separate",
+       "last session" in card and "-4.00%" in card)
+
+    # A feed with no open must not print a zero or a made-up percentage.
+    thin = dict(base, open_price=None, intraday_pct=None)
+    thin_card = render_card(thin)
+    ok("a missing open renders as an em dash", thin_card.count("—") >= 2)
+    ok("and invents no percentage", "+0.00%" not in thin_card)
+    ok("while the rest of the card still renders",
+       "$96.00" in thin_card and "last session" in thin_card)
+
+    # A no-data ticker is still not "not set up".
+    nodata = dict(base, status="NO PRICE DATA")
+    ok("a ticker with no prices says so, not 'waiting'",
+       "no data" in render_card(nodata)
+       and "not the same as" in render_card(nodata))
+
+    # -- the columns can be added to a database that predates them --------
+    old = sqlite3.connect(":memory:")
+    old.executescript(
+        "CREATE TABLE wheel_state (ticker TEXT PRIMARY KEY, as_of TEXT,"
+        " close REAL, move_pct REAL, clouds_green INTEGER, qualifies INTEGER,"
+        " why TEXT, green_streak INTEGER, last_qualified TEXT,"
+        " qualified_count INTEGER, sessions INTEGER, status TEXT,"
+        " updated_at TEXT);"
+        "INSERT INTO wheel_state (ticker, close, status) VALUES ('OLD',1,'OK')")
+    migrate_wheel_state(old)
+    cols = {r[1] for r in old.execute("PRAGMA table_info(wheel_state)")}
+    ok("the migration adds both columns", {"open_price", "intraday_pct"} <= cols)
+    ok("an existing row survives it",
+       old.execute("SELECT close FROM wheel_state").fetchone()[0] == 1)
+    ok("and carries NULL rather than a fabricated open",
+       old.execute("SELECT open_price FROM wheel_state").fetchone()[0] is None)
+    migrate_wheel_state(old)
+    ok("running the migration twice is harmless",
+       len({r[1] for r in old.execute("PRAGMA table_info(wheel_state)")})
+       == len(cols))
 
     # -- breadth is shown, so one name does not read as a complex ---------
     lone = breadth_badge({"detail": json.dumps(

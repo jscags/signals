@@ -111,6 +111,7 @@ def evaluate(bars, clouds=CLOUDS, drop_pct=DROP_PCT):
         return []
     days = [b[0] for b in bars]
     closes = [float(b[4]) for b in bars]
+    opens = [b[1] for b in bars]
     greens = cloud_greens(closes, clouds)
     moves = daily_moves(closes)
     out = []
@@ -128,9 +129,35 @@ def evaluate(bars, clouds=CLOUDS, drop_pct=DROP_PCT):
         else:
             why, qualifies = f"qualifies ({move:+.2f}%)", True
         out.append({"day": day, "close": closes[i], "move": move,
+                    "open": opens[i], "intraday": intraday(opens[i],
+                                                           closes[i]),
                     "clouds_green": green, "qualifies": qualifies,
                     "why": why})
     return out
+
+
+def intraday(open_, close):
+    """Close against the SAME session's open, in percent, or None.
+
+    A different measurement from `move`, which is close against the PREVIOUS
+    close and is what the red-day rule is written in. The two disagree
+    whenever a session gaps: a fund can open far below yesterday's close,
+    rally all day, and finish red on the rule while being green from the
+    open. Both are true and they answer different questions, so this is
+    reported alongside `move` rather than instead of it, and the setup rule
+    is untouched.
+
+    A missing or non-positive open is None, never 0.0 -- these funds do not
+    open at zero, so a zero is a gap in the feed, and dividing by it would
+    either crash or invent a number.
+    """
+    try:
+        o, c = float(open_), float(close)
+    except (TypeError, ValueError):
+        return None
+    if o <= 0:
+        return None
+    return (c - o) / o * 100.0
 
 
 def latest_state(bars, clouds=CLOUDS, drop_pct=DROP_PCT):
@@ -301,6 +328,34 @@ def selftest():
     ok("state reports the green streak", state["green_streak"] > 0)
     ok("state reports the last qualifying day",
        state["last_qualified"] == "2026-03-22")
+
+    # -- close against the open, which is NOT close against yesterday ----
+    ok("a close above its open is positive",
+       abs(intraday(100.0, 105.0) - 5.0) < 1e-12)
+    ok("a close below its open is negative",
+       abs(intraday(100.0, 95.0) + 5.0) < 1e-12)
+    ok("an unchanged session is zero, not None", intraday(100.0, 100.0) == 0.0)
+    # These funds do not open at zero; a zero is a hole in the feed, and
+    # dividing by it would either crash or invent a number.
+    for bad in (0, 0.0, -1.0, None, "", "n/a"):
+        ok(f"a {bad!r} open gives None rather than a number",
+           intraday(bad, 100.0) is None)
+    ok("a missing close gives None too", intraday(100.0, None) is None)
+
+    # The two measures must disagree on a gap, which is the whole reason
+    # both are shown: open far below yesterday's close, rally all day,
+    # finish red on the rule and green from the open.
+    gap = [("d1", 100.0, 100.0, 100.0, 100.0, 1),
+           ("d2", 90.0, 97.0, 90.0, 96.0, 1)]
+    rows = evaluate(gap + [], ((1, 2), (1, 2)))
+    last = rows[-1]
+    ok("the red-day rule still measures close against the previous close",
+       abs(last["move"] + 4.0) < 1e-9)
+    ok("while vs-open is positive on the same session",
+       last["intraday"] is not None and last["intraday"] > 6.0)
+    ok("so the two genuinely disagree on a gap day",
+       (last["move"] < 0) and (last["intraday"] > 0))
+    ok("and the open travels with the row", last["open"] == 90.0)
 
     print(f"wheel selftest: {checks} checks passed")
     return 0
