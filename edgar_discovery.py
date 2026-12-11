@@ -3479,6 +3479,60 @@ def selftest_gauges():
        "they are different sentences",
        "g-lag" not in tile("2026-10-20", stale=True))
 
+    # -- "every day refused" is two opposite diagnoses, so it is tested ---
+    ok("the control day is far outside any plausible publication lag",
+       (market_today() - control_index_day()).days >= 21)
+
+    import sqlite3 as _sqlite
+    _rc = _sqlite.connect(":memory:")
+    _rc.executescript(
+        "CREATE TABLE run_log (run_date TEXT, source TEXT, status TEXT,"
+        " n_docs INT, n_events INT, started_at TEXT, finished_at TEXT,"
+        " n_candidates INT, n_skipped INT, n_refused INT,"
+        " PRIMARY KEY (run_date, source));")
+
+    def _log(day, status):
+        _rc.execute("INSERT OR REPLACE INTO run_log (run_date, source, status)"
+                    " VALUES (?,'edgar_daily',?)", (day, status))
+
+    t0 = market_today()
+
+    def _back(n):
+        d, seen = t0, 0
+        while seen < n:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                seen += 1
+        return d
+
+    recent, older = _back(2), _back(4)
+    _log(recent.isoformat(), "index_unavailable")
+    _log(older.isoformat(), "index_unavailable")
+    _rc.commit()
+    got = retry_days(_rc)
+    ok("a day the SEC refused is asked for again",
+       recent in got and older in got)
+    ok("and the oldest comes first", got == sorted(got))
+
+    _log(recent.isoformat(), "ok")
+    _rc.commit()
+    ok("a day since collected is NOT asked for again",
+       recent not in retry_days(_rc))
+
+    stale_day = t0 - timedelta(days=45)
+    _log(stale_day.isoformat(), "index_unavailable")
+    _rc.commit()
+    ok("a long-dead day ages out rather than being re-asked forever",
+       stale_day not in retry_days(_rc))
+
+    for n in range(20):
+        _log((t0 - timedelta(days=n)).isoformat(), "index_unavailable")
+    _rc.commit()
+    ok("the retry list is bounded, so an outage cannot flood a run",
+       len(retry_days(_rc)) <= 8)
+    ok("and never asks for a weekend",
+       all(d.weekday() < 5 for d in retry_days(_rc)))
+
     # -- a failed index says WHICH failure, not a list of possibilities ---
     # Three days of failing runs printed "not published yet, refused, or
     # unreachable" and said nothing about which. The distinction is already
@@ -3847,6 +3901,67 @@ def gauge_history_points(conn, name, today=None, days=GAUGE_HISTORY_DAYS):
         "SELECT as_of, value FROM gauge_history"
         " WHERE name = ? AND as_of >= ? AND as_of <= ?"
         " ORDER BY as_of", (name, floor, today.isoformat()))]
+
+
+CONTROL_INDEX_BACK = 21        # business days: far outside any plausible lag
+
+
+def control_index_day():
+    """A business day the SEC has certainly published by now.
+
+    Used to tell a blocked client from a publication lag. Far enough back
+    that no plausible lag reaches it, recent enough to still be served.
+    """
+    return business_days_back(CONTROL_INDEX_BACK)[0]
+
+
+def index_serves(day):
+    """Whether the SEC hands us that day's index at all.
+
+    Only the distinction matters, so every failure is False and a body of
+    any size is True. A 404 comes back as None from fetch() and counts as
+    served: the host answered us, which is the question being asked.
+    """
+    try:
+        return fetch(index_url(day)) is not None
+    except RuntimeError:
+        return False
+
+
+def retry_days(conn, within_days=10, cap=8):
+    """Days recorded unavailable that were never collected since.
+
+    The SEC publishes a late index days after the fact, and a window that
+    only looks at the last three business days never looks at those days
+    again -- they become a permanent hole in the record rather than a gap
+    that fills itself. These are re-asked, oldest first, bounded so a long
+    outage cannot turn one run into hundreds of requests.
+
+    `within_days` is short on purpose. A market holiday is a weekday with
+    no index and answers 403 forever -- indistinguishable from "not
+    published yet" by status alone -- so every holiday would otherwise be
+    re-asked once a run until it aged out. Ten days is long enough for a
+    genuinely late index and short enough that a holiday costs a handful of
+    requests rather than a month of them. The cost of the bound is that an
+    index published more than ten days late is never picked up; run_log
+    still records it as unavailable, so it stays visible.
+    """
+    floor = (market_today() - timedelta(days=within_days)).isoformat()
+    rows = conn.execute(
+        "SELECT run_date FROM run_log WHERE source = 'edgar_daily'"
+        " AND status = 'index_unavailable' AND run_date >= ?"
+        " GROUP BY run_date"
+        " HAVING SUM(status = 'ok') = 0"
+        " ORDER BY run_date", (floor,)).fetchall()
+    out = []
+    for (stamp,) in rows:
+        try:
+            day = date.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if day.weekday() < 5:
+            out.append(day)
+    return out[:cap]
 
 
 def business_days_back(n):
@@ -6564,6 +6679,14 @@ def main():
 
     if args.backfill:
         days = business_days_back(args.backfill)
+        # Days the SEC refused earlier and has had time to publish since.
+        # Without this a late index is never asked for twice and the day is
+        # lost for good, which is a quieter failure than the loud one above.
+        late = [d for d in retry_days(conn) if d not in days]
+        if late:
+            print(f"re-asking {len(late)} day(s) previously unavailable: "
+                  f"{', '.join(str(d) for d in late)}")
+            days = sorted(set(days) | set(late))
     elif args.date:
         days = [datetime.strptime(args.date, "%Y-%m-%d").date()]
     else:
@@ -6575,11 +6698,33 @@ def main():
     # tally would read as noise where a single total reads as a symptom.
     report_degraded()
     if outcomes and all(o == "unavailable" for o in outcomes):
-        # One refused index is a publication gap; every index refused is us.
-        sys.exit(
-            "every daily index was refused. That is a blocked client, not a\n"
-            "timing gap -- check EDGAR_USER_AGENT and how often this is running."
-        )
+        # "Every day refused" has two causes and they are OPPOSITES. A
+        # blocked client cannot fetch anything. A publication lag refuses
+        # only the days the SEC has not published yet -- which is every day
+        # in a short backfill window whenever the lag is longer than the
+        # window. This asserted the first without ever testing for the
+        # second, and on 2026-12-11 it was the wrong one: a probe fetched
+        # month-old indexes fine while four consecutive trading days were
+        # refused. Three days of runs failed with a confident wrong reason.
+        #
+        # So the claim is now checked before it is made. One extra request,
+        # for a day old enough that the SEC has certainly published it.
+        control = control_index_day()
+        if index_serves(control):
+            print(
+                f"\nevery index in the window was refused, but {control} "
+                f"serves.\nThat is a PUBLICATION LAG, not a blocked client: "
+                f"the SEC answers 403\nfor an index it has not published, "
+                f"and the window asked only for days\nnewer than the lag. "
+                f"Nothing was collected; nothing is wrong with the client.",
+                flush=True)
+        else:
+            sys.exit(
+                f"every daily index was refused, including {control}, which\n"
+                f"the SEC has certainly published. That is a blocked client,\n"
+                f"not a timing gap -- check EDGAR_USER_AGENT and how often\n"
+                f"this is running."
+            )
 
     # Housekeeping every run, not on request. A score computed against a bad
     # denominator sat on the published dashboard reading 5,100% of the company
