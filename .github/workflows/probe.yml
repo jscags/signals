@@ -47,6 +47,9 @@ jobs:
             # nothing: not theses.json, not the database.
             calibrate)
               python3 thesis_track.py --calibrate "$SAMPLE" ;;
+            # Why the SEC is refusing us: the client, the host, or the days.
+            edgar-block)
+              python3 edgar_discovery.py --probe-edgar-block ;;
             gauges|brent|history)
               python3 edgar_discovery.py "--probe-${TARGET}" ;;
             *)

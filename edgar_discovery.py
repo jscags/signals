@@ -3558,6 +3558,83 @@ def selftest_gauges():
     return 0
 
 
+def probe_edgar_block(timeout=30):
+    """Why the SEC is refusing us: the client, the host, or the days.
+
+    Every daily index has answered 403 since 2026-12-09. The refusal message
+    offers "a malformed User-Agent or rate limiting", which is two guesses,
+    and a third is just as likely: the SEC blocking the address range a CI
+    runner sits in. Those call for completely different responses, so this
+    separates them by asking three questions whose answers cannot all be
+    explained by one cause.
+
+      OLD daily indexes, long since published. If today's index 403s and a
+      month-old one serves, the days are the problem. If both 403, the
+      client is.
+
+      data.sec.gov, a different host on different infrastructure, reached
+      with the same User-Agent. If it serves while www.sec.gov refuses, the
+      User-Agent is fine and the block is host- or path-specific.
+
+      A browser-shaped User-Agent against the same URL. If that serves what
+      ours is refused, the declared contact is being rejected rather than
+      the address. Sent ONCE, as a diagnostic: the SEC asks for a declared
+      contact and this repo will keep sending one.
+
+    Writes nothing, adopts nothing, changes no default.
+    """
+    import urllib.request as _u
+    today = date.today()
+    checks = []
+    for back in (1, 7, 35):
+        day = today - timedelta(days=back)
+        checks.append((f"index -{back}d ({day})", index_url(day), USER_AGENT))
+    checks.append(("data.sec.gov submissions",
+                   "https://data.sec.gov/submissions/CIK0000320193.json",
+                   USER_AGENT))
+    checks.append(("index -7d, browser UA",
+                   index_url(today - timedelta(days=7)),
+                   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 "
+                   "Safari/537.36"))
+
+    print("EDGAR BLOCK PROBE -- writes nothing, adopts nothing\n")
+    print(f"configured User-Agent: {USER_AGENT!r}\n")
+    results = []
+    for label, url, ua in checks:
+        req = _u.Request(url, headers={"User-Agent": ua})
+        started = time.time()
+        try:
+            with _u.urlopen(req, timeout=timeout) as resp:
+                status, n = resp.status, len(resp.read())
+        except urllib.error.HTTPError as exc:
+            status, n = exc.code, len(exc.read() or b"")
+        except (urllib.error.URLError, OSError) as exc:
+            print(f"  {label:32} NO ANSWER  {type(exc).__name__}: {exc}")
+            results.append((label, None))
+            continue
+        print(f"  {label:32} HTTP {status}  {n:,}B  "
+              f"{time.time() - started:.1f}s")
+        results.append((label, status))
+        time.sleep(MIN_REQUEST_INTERVAL)
+
+    ok = {s for _l, s in results if s == 200}
+    print()
+    if not ok:
+        print("NOTHING served. The client is blocked outright, which points "
+              "at the address range rather than one URL.")
+    elif any(s == 200 for l, s in results if "browser UA" in l) and \
+            all(s != 200 for l, s in results if l.startswith("index -")
+                and "browser" not in l):
+        print("The browser User-Agent served what ours was refused: the "
+              "DECLARED CONTACT is being rejected, not the address.")
+    elif any(s == 200 for l, s in results if "data.sec.gov" in l):
+        print("data.sec.gov serves while www.sec.gov refuses: the "
+              "User-Agent is acceptable and the block is host-specific.")
+    print("\nThis probe reports. It adopts nothing and changes no default.")
+    return 0
+
+
 def probe_brent_sources(timeout=20):
     """How FRESH each Brent candidate is, not merely whether it answers."""
     print("BRENT CANDIDATE PROBE -- writes nothing, adopts nothing\n")
@@ -6299,6 +6376,9 @@ def main():
                     help="diagnostic: how much back history each gauge "
                          "payload already carries, which decides whether a "
                          "90-day line can be drawn now or has to accumulate")
+    ap.add_argument("--probe-edgar-block", action="store_true",
+                    help="diagnostic: whether the SEC is refusing the client, "
+                         "the host or the days; adopts nothing")
     ap.add_argument("--probe-brent", action="store_true",
                     help="diagnostic: which Brent candidate sources answer "
                          "from wherever this runs, and how fast -- adopts "
@@ -6383,6 +6463,8 @@ def main():
 
     if args.probe_gauges:
         return probe_gauges()
+    if args.probe_edgar_block:
+        return probe_edgar_block()
     if args.probe_brent:
         return probe_brent_sources()
     if args.probe_history:
