@@ -3586,7 +3586,15 @@ def probe_edgar_block(timeout=30):
     import urllib.request as _u
     today = date.today()
     checks = []
-    for back in (1, 7, 35):
+    # Walk back a day at a time. The question is not "does the host answer"
+    # -- it does -- but WHERE the boundary between refused and served sits,
+    # because that is the publication lag and it is what the backfill
+    # window has to clear.
+    for back in range(1, 13):
+        day = today - timedelta(days=back)
+        checks.append((f"index -{back:>2}d ({day:%a %Y-%m-%d})",
+                       index_url(day), USER_AGENT))
+    for back in (35,):
         day = today - timedelta(days=back)
         checks.append((f"index -{back}d ({day})", index_url(day), USER_AGENT))
     checks.append(("data.sec.gov submissions",
@@ -3618,19 +3626,48 @@ def probe_edgar_block(timeout=30):
         results.append((label, status))
         time.sleep(MIN_REQUEST_INTERVAL)
 
-    ok = {s for _l, s in results if s == 200}
+    # The conclusion is drawn in the order the evidence rules things out,
+    # cheapest and broadest first. An earlier version of this checked
+    # data.sec.gov before checking whether www.sec.gov served ANY day, and
+    # announced a host-specific block while www.sec.gov was serving fine --
+    # a confidently worded wrong answer, which is the failure this whole
+    # repo is built to avoid, produced by the tool meant to diagnose it.
+    indexes = [(l, s) for l, s in results
+               if l.startswith("index -") and "browser" not in l]
+    served = [l for l, s in indexes if s == 200]
+    refused = [l for l, s in indexes if s == 403]
+    browser = next((s for l, s in results if "browser UA" in l), None)
+    ours_same_url = next((s for l, s in indexes if "-7d" in l), None)
+
     print()
-    if not ok:
-        print("NOTHING served. The client is blocked outright, which points "
-              "at the address range rather than one URL.")
-    elif any(s == 200 for l, s in results if "browser UA" in l) and \
-            all(s != 200 for l, s in results if l.startswith("index -")
-                and "browser" not in l):
-        print("The browser User-Agent served what ours was refused: the "
-              "DECLARED CONTACT is being rejected, not the address.")
-    elif any(s == 200 for l, s in results if "data.sec.gov" in l):
-        print("data.sec.gov serves while www.sec.gov refuses: the "
-              "User-Agent is acceptable and the block is host-specific.")
+    if not served and not any(s == 200 for _l, s in results):
+        print("NOTHING served, on either host. The client is blocked "
+              "outright, which points at the address range.")
+    elif not served:
+        print("www.sec.gov refused every daily index while another host "
+              "served: the block is specific to this host or path.")
+    elif refused:
+        # The boundary is the finding.
+        newest_served = served[0]
+        oldest_refused = refused[-1]
+        print(f"www.sec.gov SERVES this client: {len(served)} of "
+              f"{len(indexes)} days returned 200.")
+        print(f"  refused, newest first: {refused[0]}")
+        print(f"  ... through:           {oldest_refused}")
+        print(f"  first to serve:        {newest_served}")
+        print("\nRecent days are refused and older days are not. That is a "
+              "PUBLICATION LAG, not a blocked client -- the SEC answers 403, "
+              "not 404, for an index it has not published. The backfill "
+              "window has to reach past this boundary or every day it asks "
+              "for will be refused.")
+    else:
+        print("Every day asked for served. Whatever refused the collector "
+              "is not reproducible from here right now.")
+
+    if browser == 403 and ours_same_url == 200:
+        print("\nThe browser User-Agent was REFUSED where the declared "
+              "contact succeeded. The contact address is not the problem "
+              "and must not be changed to look like a person.")
     print("\nThis probe reports. It adopts nothing and changes no default.")
     return 0
 
