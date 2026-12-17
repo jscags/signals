@@ -2449,15 +2449,24 @@ def run_day(conn, day, tickers, limit=None):
     started = datetime.utcnow().isoformat(timespec="seconds")
     try:
         body = fetch(index_url(day))
-    except RuntimeError:
+    except RuntimeError as exc:
         # The SEC answers 403, not 404, for a daily index that has not been
         # published yet. One day being early is not a reason to abandon the
         # days already collected -- and letting it raise did exactly that,
         # discarding two good days' work before the caller could store it.
         # main() still exits non-zero when EVERY day is refused, which is what
         # an actually blocked client looks like.
+        #
+        # The REASON is printed, not summarised away. _fetch_once already
+        # distinguishes a 403 (with the User-Agent that was rejected) from a
+        # 5xx from a transport failure, and this used to catch all of that
+        # and print one line reading "not published yet, refused, or
+        # unreachable" -- three different diagnoses, only one of which can be
+        # true, with no way to tell which. Three days of failing runs said
+        # exactly nothing about why.
+        reason = " ".join(str(exc).split())
         log_run(conn, day, "index_unavailable", 0, 0, started)
-        print(f"{day}  index unavailable — not published yet, refused, or unreachable")
+        print(f"{day}  index unavailable — {reason}")
         return "unavailable"
 
     if body is None:
@@ -2881,13 +2890,41 @@ FEAR_GREED_URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata
 # 32-character key; Stooq hangs or 404s; Yahoo returns 429 from a runner's
 # shared address.
 #
-# The cost of a mirror is that it can quietly stop updating, and a frozen
-# number still renders as a tile. BRENT_MAX_AGE_DAYS is the guard: past that,
-# the reading is refused and the gauge goes stale rather than presenting a
-# stale price as today's.
+# Re-probed 2026-11-02, after the tile was noticed showing a week-old price.
+# Still the only usable keyless source, and the alternatives failed in three
+# different ways, none of which a status code alone would have revealed:
+#
+#   datahub_mirror   200, newest 2026-10-27, SIX DAYS OLD
+#   fred_api_nokey   400, "api_key is not a 32 character ... string"
+#   stooq_quote      404, the path has moved or been withdrawn
+#   stooq_daily_*    200 -- carrying a JavaScript bot challenge, not a series
+#   yahoo_chart      429, rate-limited on the runner's shared address
+#
+# The Stooq result is the instructive one: HTTP 200, 796 bytes, "This site
+# requires JavaScript to verify your browser". A success code wrapped around
+# a refusal. Getting past it would mean defeating a bot check, which is not
+# something this repo will do for an oil price.
+#
+# So six days of publication lag is what this gauge COSTS, not a fault. The
+# series itself is sound -- gaps across the last ninety rows are 1, 3 and 4
+# days: weekends and a holiday.
+#
+# Two different jobs, which were conflated in one number until now:
+#
+#   BRENT_MAX_AGE_DAYS refuses a reading outright. It should mean "this feed
+#   has STOPPED", so it sits well clear of any legitimate lag. Normal lag
+#   reaches 6-7 days, and the schedule adds up to 2 more across a weekend
+#   (3 over a holiday), so a perfectly healthy reading can be 10 days old at
+#   render time. At 14 this was one day from refusing a working feed, which
+#   is far too tight for a tripwire.
+#
+#   gauge_lag() + the g-lag mark TELL THE READER how far behind the number
+#   is, every day, without refusing anything. That is the job the old 14 was
+#   failing at, and it is the one that actually matters here: the number was
+#   never wrong, it was just older than it looked.
 BRENT_URL = ("https://raw.githubusercontent.com/datasets/oil-prices"
              "/main/data/brent-daily.csv")
-BRENT_MAX_AGE_DAYS = 14
+BRENT_MAX_AGE_DAYS = 21
 TREASURY_YIELD_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
     "pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value={year}")
@@ -3337,8 +3374,16 @@ BRENT_CANDIDATES = (
     ("fred_api_nokey", "https://api.stlouisfed.org/fred/series/observations"
      "?series_id=DCOILBRENTEU&file_type=json&limit=2&sort_order=desc"
      "&api_key=probe_no_key"),
-    # Stooq's published CSV download. Keyless, continuous Brent future.
-    ("stooq_csv", "https://stooq.com/q/l/?s=cb.f&f=sd2t2ohlc&h&e=csv"),
+    # Stooq's live-quote endpoint. Answered 404 on 2026-11-02 -- the path
+    # has moved or been withdrawn. Kept so the next probe re-checks it
+    # rather than someone re-deriving the same dead URL from memory.
+    ("stooq_quote", "https://stooq.com/q/l/?s=cb.f&f=sd2t2ohlc&h&e=csv"),
+    # Stooq's HISTORICAL daily download, a different endpoint from the one
+    # above and the one that serves a dated series. Keyless. Two Brent
+    # symbols are tried because stooq's naming is not documented and a
+    # wrong symbol returns a page, not an error.
+    ("stooq_daily_cb_f", "https://stooq.com/q/d/l/?s=cb.f&i=d"),
+    ("stooq_daily_cb_c", "https://stooq.com/q/d/l/?s=cb.c&i=d"),
     # Yahoo's chart endpoint. Undocumented and unsanctioned -- included so the
     # choice is informed, NOT because it is adopted.
     ("yahoo_chart", "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -3352,9 +3397,367 @@ BRENT_CANDIDATES = (
 )
 
 
+def newest_observation(text, today=None):
+    """The most recent date a payload mentions, and how old it is.
+
+    Reachability stopped being the question. Every candidate answers; what
+    separates them is PUBLICATION LAG, and that is not visible in a status
+    code. The mirror in use returns HTTP 200 with a clean business-daily
+    series whose newest row is several days old, so the gauge renders a
+    price from last week wearing today's styling.
+
+    Dates are looked for in two shapes -- ISO yyyy-mm-dd and bare unix
+    seconds -- because the candidates are a mix of CSV and JSON. Anything
+    in the future, or absurdly old, is ignored rather than trusted: a
+    payload can carry a copyright year or a request echo, and the point is
+    to be hard to fool, not to find a number.
+    """
+    today = today or date.today()
+    best = None
+    for raw in re.findall(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            d = date.fromisoformat(raw)
+        except ValueError:
+            continue
+        if date(2000, 1, 1) <= d <= today and (best is None or d > best):
+            best = d
+    for raw in re.findall(r"\b1[0-9]{9}\b", text):
+        try:
+            d = datetime.fromtimestamp(int(raw), UTC).date()
+        except (ValueError, OSError, OverflowError):
+            continue
+        if date(2000, 1, 1) <= d <= today and (best is None or d > best):
+            best = d
+    return (best, (today - best).days) if best else (None, None)
+
+
+def selftest_gauges():
+    """Offline checks for the gauge parsing and the two kinds of oldness.
+
+    This module has no test harness of its own and is far too large to grow
+    one here, so these cover the functions this change touches and nothing
+    else. Every check runs without a network.
+    """
+    checks = 0
+
+    def ok(label, cond):
+        nonlocal checks
+        assert cond, "FAILED: " + label
+        checks += 1
+
+    t = date(2026, 11, 2)
+
+    # -- how old is the reading, and can we even tell ---------------------
+    ok("a reading from today is zero days behind",
+       gauge_lag("2026-11-02", t) == 0)
+    ok("a Friday close read on Monday is two days behind",
+       gauge_lag("2026-10-31", t) == 2)
+    ok("the lag the mirror actually had is measured",
+       gauge_lag("2026-10-20", t) == 13)
+    for junk in (None, "", "unknown", "not-a-date", "2026-13-45"):
+        ok("an unreadable date gives no lag rather than a wrong one",
+           gauge_lag(junk, t) is None)
+
+    def tile(as_of, stale=False):
+        return _gauge_tile("T", "1", "u", "l", False, "", "", [],
+                           as_of=as_of, stale=stale, today=t)
+
+    # -- the number says WHICH DAY it is, at any lag -----------------------
+    # The case that prompted this: a page built on 2026-12-17 showing a
+    # Brent reading from 2026-12-15 under the word "spot", with nothing
+    # saying so. Two days is inside the lag mark's tolerance on purpose, so
+    # the mark stayed silent and the date lived in the footer in small grey
+    # type beside a hero number in large type.
+    ok("today's reading says today", reading_day("2026-11-02", t) == "today")
+    ok("yesterday is named, not dated",
+       reading_day("2026-11-01", t) == "yesterday")
+    ok("anything older is dated plainly",
+       reading_day("2026-10-30", t) == "Fri 30 Oct")
+    for junk in (None, "", "unknown", "not-a-date"):
+        ok("an unreadable date yields no dateline", reading_day(junk, t) is None)
+
+    two_days = tile("2026-10-31")
+    ok("a two-day-old reading states its date on the tile",
+       "Sat 31 Oct" in two_days)
+    ok("and that date sits in the reading, not the footnotes",
+       two_days.index("g-dateline") < two_days.index("g-foot"))
+    ok("while the lag mark still stays quiet at two days",
+       "g-lag" not in two_days)
+    ok("the dateline is emphasised once it is older than yesterday",
+       'g-when back' in two_days)
+    ok("and not emphasised when it is current",
+       'g-when back' not in tile("2026-11-02"))
+    ok("a current reading still says so rather than going blank",
+       ">today<" in tile("2026-11-02"))
+
+    # -- a lagging source is marked, and NOT as a failed refresh -------
+    fresh = tile("2026-11-01")
+    ok("a current reading carries no mark",
+       "g-lag" not in fresh and "g-stale" not in fresh)
+    ok("a weekend-old reading is not nagged about",
+       "g-lag" not in tile("2026-10-30"))
+    behind = tile("2026-10-27")
+    ok("a source a few days behind says so", "source 6d behind" in behind)
+    ok("and says it quietly at that distance", "warn" not in behind)
+    old = tile("2026-10-20")
+    ok("a week-plus behind is marked warm", 'class="g-lag warn"' in old)
+    ok("a failed refresh still says the refresh failed",
+       "last refresh failed" in tile("2026-10-20", stale=True))
+    ok("and a failed refresh is not ALSO called a lagging source -- "
+       "they are different sentences",
+       "g-lag" not in tile("2026-10-20", stale=True))
+
+    # -- "every day refused" is two opposite diagnoses, so it is tested ---
+    ok("the control day is far outside any plausible publication lag",
+       (market_today() - control_index_day()).days >= 21)
+
+    import sqlite3 as _sqlite
+    _rc = _sqlite.connect(":memory:")
+    _rc.executescript(
+        "CREATE TABLE run_log (run_date TEXT, source TEXT, status TEXT,"
+        " n_docs INT, n_events INT, started_at TEXT, finished_at TEXT,"
+        " n_candidates INT, n_skipped INT, n_refused INT,"
+        " PRIMARY KEY (run_date, source));")
+
+    def _log(day, status):
+        _rc.execute("INSERT OR REPLACE INTO run_log (run_date, source, status)"
+                    " VALUES (?,'edgar_daily',?)", (day, status))
+
+    t0 = market_today()
+
+    def _back(n):
+        d, seen = t0, 0
+        while seen < n:
+            d -= timedelta(days=1)
+            if d.weekday() < 5:
+                seen += 1
+        return d
+
+    recent, older = _back(2), _back(4)
+    _log(recent.isoformat(), "index_unavailable")
+    _log(older.isoformat(), "index_unavailable")
+    _rc.commit()
+    got = retry_days(_rc)
+    ok("a day the SEC refused is asked for again",
+       recent in got and older in got)
+    ok("and the oldest comes first", got == sorted(got))
+
+    _log(recent.isoformat(), "ok")
+    _rc.commit()
+    ok("a day since collected is NOT asked for again",
+       recent not in retry_days(_rc))
+
+    stale_day = t0 - timedelta(days=45)
+    _log(stale_day.isoformat(), "index_unavailable")
+    _rc.commit()
+    ok("a long-dead day ages out rather than being re-asked forever",
+       stale_day not in retry_days(_rc))
+
+    for n in range(20):
+        _log((t0 - timedelta(days=n)).isoformat(), "index_unavailable")
+    _rc.commit()
+    ok("the retry list is bounded, so an outage cannot flood a run",
+       len(retry_days(_rc)) <= 8)
+    ok("and never asks for a weekend",
+       all(d.weekday() < 5 for d in retry_days(_rc)))
+
+    # -- a failed index says WHICH failure, not a list of possibilities ---
+    # Three days of failing runs printed "not published yet, refused, or
+    # unreachable" and said nothing about which. The distinction is already
+    # computed in _fetch_once; it was being summarised away one frame up.
+    import sqlite3 as _sq, datetime as _dt, io as _io, contextlib as _ctx
+    _c = _sq.connect(":memory:")
+    _c.executescript(
+        "CREATE TABLE run_log (run_date TEXT, source TEXT, status TEXT,"
+        " n_docs INT, n_events INT, started_at TEXT, finished_at TEXT,"
+        " n_candidates INT, n_skipped INT, n_refused INT,"
+        " PRIMARY KEY (run_date, source));")
+    _real = globals()["fetch"]
+    try:
+        for raised, want in (
+                (FetchError("SEC returned 403 for u\nCurrent value: 'ua'"),
+                 "403"),
+                (FetchError("could not reach u: timed out"), "timed out"),
+                (FetchError("SEC returned 503 for u"), "503")):
+            globals()["fetch"] = (
+                lambda *a, _e=raised, **k: (_ for _ in ()).throw(_e))
+            buf = _io.StringIO()
+            with _ctx.redirect_stdout(buf):
+                outcome = run_day(_c, _dt.date(2026, 12, 10), [], limit=1)
+            printed = buf.getvalue()
+            ok(f"a failing index reports {want}, not a list of maybes",
+               want in printed)
+            ok("and still returns 'unavailable' so good days survive",
+               outcome == "unavailable")
+        ok("the generic three-way phrasing is gone",
+           "not published yet, refused, or unreachable" not in buf.getvalue())
+    finally:
+        globals()["fetch"] = _real
+
+    # -- the freshness the probe reports ----------------------------------
+    ok("the newest ISO date in a payload wins",
+       newest_observation("2026-10-01\n2026-10-30\n2026-10-15", t)[0]
+       == date(2026, 10, 30))
+    ok("and its age is reported",
+       newest_observation("2026-10-30", t)[1] == 3)
+    ok("a future date is not trusted",
+       newest_observation("2099-01-01", t)[0] is None)
+    ok("nor one from before the series could exist",
+       newest_observation("1823-05-01", t)[0] is None)
+    ok("a payload with no date reports none",
+       newest_observation("no dates here", t) == (None, None))
+    ok("a unix timestamp is read too",
+       newest_observation('{"timestamp":[1793491200]}', t)[0] is not None)
+
+    # -- parse_brent still refuses what it was built to refuse ------------
+    rows = "\n".join(f"2026-10-{d:02d},100.0" for d in range(1, 21))
+    out = parse_brent("Date,Price\n" + rows, today=date(2026, 10, 25))
+    ok("the newest dated row wins", out["as_of"] == "2026-10-20")
+    try:
+        parse_brent("Date,Price\n" + rows, today=date(2026, 11, 20))
+        refused = False
+    except FetchError:
+        refused = True
+    ok("a reading past the age limit is refused, not rendered", refused)
+    # The limit must clear a HEALTHY worst case: ~7 days of publication lag
+    # plus a weekend or holiday with no scheduled run. At 14 it was one day
+    # from refusing a working feed.
+    ok("a healthy reading at the worst realistic lag is NOT refused",
+       parse_brent("Date,Price\n" + rows,
+                   today=date(2026, 10, 30))["as_of"] == "2026-10-20")
+    ok("the refusal limit clears normal lag by a clear margin",
+       BRENT_MAX_AGE_DAYS >= 21)
+    ok("and the lag mark fires long before the refusal does",
+       GAUGE_LAG_WARN_DAYS < BRENT_MAX_AGE_DAYS)
+    try:
+        parse_brent("Date,Price\n2026-10-01,.\n2026-10-02,NA", today=t)
+        empty = False
+    except FetchError:
+        empty = True
+    ok("a feed of no observations is refused, not read as zero", empty)
+
+    print(f"gauge selftest: {checks} checks passed")
+    return 0
+
+
+def probe_edgar_block(timeout=30):
+    """Why the SEC is refusing us: the client, the host, or the days.
+
+    Every daily index has answered 403 since 2026-12-09. The refusal message
+    offers "a malformed User-Agent or rate limiting", which is two guesses,
+    and a third is just as likely: the SEC blocking the address range a CI
+    runner sits in. Those call for completely different responses, so this
+    separates them by asking three questions whose answers cannot all be
+    explained by one cause.
+
+      OLD daily indexes, long since published. If today's index 403s and a
+      month-old one serves, the days are the problem. If both 403, the
+      client is.
+
+      data.sec.gov, a different host on different infrastructure, reached
+      with the same User-Agent. If it serves while www.sec.gov refuses, the
+      User-Agent is fine and the block is host- or path-specific.
+
+      A browser-shaped User-Agent against the same URL. If that serves what
+      ours is refused, the declared contact is being rejected rather than
+      the address. Sent ONCE, as a diagnostic: the SEC asks for a declared
+      contact and this repo will keep sending one.
+
+    Writes nothing, adopts nothing, changes no default.
+    """
+    import urllib.request as _u
+    today = date.today()
+    checks = []
+    # Walk back a day at a time. The question is not "does the host answer"
+    # -- it does -- but WHERE the boundary between refused and served sits,
+    # because that is the publication lag and it is what the backfill
+    # window has to clear.
+    for back in range(1, 13):
+        day = today - timedelta(days=back)
+        checks.append((f"index -{back:>2}d ({day:%a %Y-%m-%d})",
+                       index_url(day), USER_AGENT))
+    for back in (35,):
+        day = today - timedelta(days=back)
+        checks.append((f"index -{back}d ({day})", index_url(day), USER_AGENT))
+    checks.append(("data.sec.gov submissions",
+                   "https://data.sec.gov/submissions/CIK0000320193.json",
+                   USER_AGENT))
+    checks.append(("index -7d, browser UA",
+                   index_url(today - timedelta(days=7)),
+                   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 "
+                   "Safari/537.36"))
+
+    print("EDGAR BLOCK PROBE -- writes nothing, adopts nothing\n")
+    print(f"configured User-Agent: {USER_AGENT!r}\n")
+    results = []
+    for label, url, ua in checks:
+        req = _u.Request(url, headers={"User-Agent": ua})
+        started = time.time()
+        try:
+            with _u.urlopen(req, timeout=timeout) as resp:
+                status, n = resp.status, len(resp.read())
+        except urllib.error.HTTPError as exc:
+            status, n = exc.code, len(exc.read() or b"")
+        except (urllib.error.URLError, OSError) as exc:
+            print(f"  {label:32} NO ANSWER  {type(exc).__name__}: {exc}")
+            results.append((label, None))
+            continue
+        print(f"  {label:32} HTTP {status}  {n:,}B  "
+              f"{time.time() - started:.1f}s")
+        results.append((label, status))
+        time.sleep(MIN_REQUEST_INTERVAL)
+
+    # The conclusion is drawn in the order the evidence rules things out,
+    # cheapest and broadest first. An earlier version of this checked
+    # data.sec.gov before checking whether www.sec.gov served ANY day, and
+    # announced a host-specific block while www.sec.gov was serving fine --
+    # a confidently worded wrong answer, which is the failure this whole
+    # repo is built to avoid, produced by the tool meant to diagnose it.
+    indexes = [(l, s) for l, s in results
+               if l.startswith("index -") and "browser" not in l]
+    served = [l for l, s in indexes if s == 200]
+    refused = [l for l, s in indexes if s == 403]
+    browser = next((s for l, s in results if "browser UA" in l), None)
+    ours_same_url = next((s for l, s in indexes if "-7d" in l), None)
+
+    print()
+    if not served and not any(s == 200 for _l, s in results):
+        print("NOTHING served, on either host. The client is blocked "
+              "outright, which points at the address range.")
+    elif not served:
+        print("www.sec.gov refused every daily index while another host "
+              "served: the block is specific to this host or path.")
+    elif refused:
+        # The boundary is the finding.
+        newest_served = served[0]
+        oldest_refused = refused[-1]
+        print(f"www.sec.gov SERVES this client: {len(served)} of "
+              f"{len(indexes)} days returned 200.")
+        print(f"  refused, newest first: {refused[0]}")
+        print(f"  ... through:           {oldest_refused}")
+        print(f"  first to serve:        {newest_served}")
+        print("\nRecent days are refused and older days are not. That is a "
+              "PUBLICATION LAG, not a blocked client -- the SEC answers 403, "
+              "not 404, for an index it has not published. The backfill "
+              "window has to reach past this boundary or every day it asks "
+              "for will be refused.")
+    else:
+        print("Every day asked for served. Whatever refused the collector "
+              "is not reproducible from here right now.")
+
+    if browser == 403 and ours_same_url == 200:
+        print("\nThe browser User-Agent was REFUSED where the declared "
+              "contact succeeded. The contact address is not the problem "
+              "and must not be changed to look like a person.")
+    print("\nThis probe reports. It adopts nothing and changes no default.")
+    return 0
+
+
 def probe_brent_sources(timeout=20):
-    """Reachability of each Brent candidate. Writes nothing, parses nothing."""
+    """How FRESH each Brent candidate is, not merely whether it answers."""
     print("BRENT CANDIDATE PROBE -- writes nothing, adopts nothing\n")
+    summary = []
     answered = 0
     for name, url in BRENT_CANDIDATES:
         print(f"{name}\n  {url[:110]}")
@@ -3372,17 +3775,38 @@ def probe_brent_sources(timeout=20):
         except (urllib.error.URLError, OSError, ValueError) as exc:
             print(f"  NO ANSWER after {time.time() - started:.1f}s  "
                   f"{type(exc).__name__}: {exc}\n")
+            summary.append((name, None, None, None))
             continue
         answered += 1
         text = body.decode("utf-8", "replace")
         print(f"  HTTP {status}  {len(body)}B in {time.time() - started:.1f}s")
+        newest, age = newest_observation(text)
+        if newest:
+            print(f"  NEWEST OBSERVATION {newest}  ({age} day(s) old)")
+        else:
+            print(f"  NEWEST OBSERVATION none found -- no usable date in "
+                  f"the payload (a 4xx body, or a shape not parsed here)")
+        summary.append((name, status, newest, age))
         print(f"  first 200B: {text[:200]!r}")
         # A chronological file puts the newest observation at the END, so the
         # head alone cannot tell a live feed from an abandoned one.
         if len(text) > 200:
             print(f"  last 200B:  {text[-200:]!r}")
         print()
-    print(f"{answered} of {len(BRENT_CANDIDATES)} candidates answered")
+    print(f"{answered} of {len(BRENT_CANDIDATES)} candidates answered\n")
+    # Ranked by lag, because lag is the decision. Reachability was settled
+    # the first time this ran; what matters now is which source is least
+    # far behind, and whether ANY of them is fresh enough to be worth
+    # swapping to. "Answers quickly" and "knows today's price" are
+    # different properties and only one of them is on the page.
+    print(f"{'candidate':>16}  {'http':>5}  {'newest':>10}  {'age':>5}")
+    for name, status, newest, age in sorted(
+            summary, key=lambda r: (r[3] is None, r[3])):
+        print(f"{name:>16}  {str(status or '-'):>5}  "
+              f"{str(newest or '-'):>10}  "
+              f"{(str(age) + 'd') if age is not None else '-':>5}")
+    print(f"\nin use: {BRENT_URL[:70]}\n"
+          f"refused past {BRENT_MAX_AGE_DAYS} days old")
     # Every candidate answering is the expected outcome; this probe reports,
     # it does not grade. A non-zero exit would say "something is broken",
     # and nothing here is broken -- the question is which source to adopt.
@@ -3505,6 +3929,67 @@ def gauge_history_points(conn, name, today=None, days=GAUGE_HISTORY_DAYS):
         "SELECT as_of, value FROM gauge_history"
         " WHERE name = ? AND as_of >= ? AND as_of <= ?"
         " ORDER BY as_of", (name, floor, today.isoformat()))]
+
+
+CONTROL_INDEX_BACK = 21        # business days: far outside any plausible lag
+
+
+def control_index_day():
+    """A business day the SEC has certainly published by now.
+
+    Used to tell a blocked client from a publication lag. Far enough back
+    that no plausible lag reaches it, recent enough to still be served.
+    """
+    return business_days_back(CONTROL_INDEX_BACK)[0]
+
+
+def index_serves(day):
+    """Whether the SEC hands us that day's index at all.
+
+    Only the distinction matters, so every failure is False and a body of
+    any size is True. A 404 comes back as None from fetch() and counts as
+    served: the host answered us, which is the question being asked.
+    """
+    try:
+        return fetch(index_url(day)) is not None
+    except RuntimeError:
+        return False
+
+
+def retry_days(conn, within_days=10, cap=8):
+    """Days recorded unavailable that were never collected since.
+
+    The SEC publishes a late index days after the fact, and a window that
+    only looks at the last three business days never looks at those days
+    again -- they become a permanent hole in the record rather than a gap
+    that fills itself. These are re-asked, oldest first, bounded so a long
+    outage cannot turn one run into hundreds of requests.
+
+    `within_days` is short on purpose. A market holiday is a weekday with
+    no index and answers 403 forever -- indistinguishable from "not
+    published yet" by status alone -- so every holiday would otherwise be
+    re-asked once a run until it aged out. Ten days is long enough for a
+    genuinely late index and short enough that a holiday costs a handful of
+    requests rather than a month of them. The cost of the bound is that an
+    index published more than ten days late is never picked up; run_log
+    still records it as unavailable, so it stays visible.
+    """
+    floor = (market_today() - timedelta(days=within_days)).isoformat()
+    rows = conn.execute(
+        "SELECT run_date FROM run_log WHERE source = 'edgar_daily'"
+        " AND status = 'index_unavailable' AND run_date >= ?"
+        " GROUP BY run_date"
+        " HAVING SUM(status = 'ok') = 0"
+        " ORDER BY run_date", (floor,)).fetchall()
+    out = []
+    for (stamp,) in rows:
+        try:
+            day = date.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if day.weekday() < 5:
+            out.append(day)
+    return out[:cap]
 
 
 def business_days_back(n):
@@ -4456,6 +4941,29 @@ h1 {
   margin-left: 8px; color: var(--warm); border: 1px solid var(--warm);
   border-radius: 2px; padding: 0 4px;
 }
+/* Which day the number is, directly under the number. Sits in the reading,
+   not in the footnotes: a tile headed "spot" is taken to mean now, and the
+   date was previously only in small grey type below the chart. */
+.g-dateline { margin: -2px 0 6px; min-height: 14px; }
+.g-when {
+  font-family: "IBM Plex Mono", monospace; font-size: 11px;
+  letter-spacing: .04em; color: var(--muted);
+}
+/* Anything older than yesterday is named rather than merely dated, so the
+   reader does not have to work out how old it is. */
+.g-when.back { color: var(--ink); }
+/* A fetch that SUCCEEDED and returned an old reading. Deliberately not
+   styled like .g-stale: a failed refresh and a lagging source call for
+   different reactions, and drawing them alike is how an outage starts
+   reading as reassurance. Muted at a few days, warm past a week. */
+.g-lag {
+  margin-left: 8px; color: var(--muted); border: 1px dotted var(--rule);
+  border-radius: 2px; padding: 0 4px;
+  /* The footer is narrow and this phrase was breaking across two lines
+     mid-sentence, with the border torn in half around it. */
+  white-space: nowrap; display: inline-block;
+}
+.g-lag.warn { color: var(--warm); border-color: var(--warm); }
 /* ---- 90-day lines ---- */
 /* The line is recessive on purpose: the hero number is the headline and this
    is the shape behind it. Only the current point wears the accent. */
@@ -5524,10 +6032,72 @@ def _gauge_track(position, midpoint, warm):
         f'<div class="g-mark {side}" style="left:{position:.4g}%"></div></div>')
 
 
+def gauge_lag(as_of, today=None):
+    """How many days behind a reading is, or None if it cannot be told.
+
+    Separate from `stale`, which means the FETCH FAILED. A gauge can be
+    fetched successfully and still be showing last week: the Brent mirror
+    answers HTTP 200 with a clean series whose newest row is several days
+    old. "We could not refresh this" and "we refreshed it and the source
+    is behind" are different sentences that were rendering identically,
+    which is the same confusion as STALE versus DORMANT one level up.
+    """
+    try:
+        d = date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        return None
+    return ((today or market_today()) - d).days
+
+
+# A reading is dated by its OBSERVATION day, so a Friday close read on a
+# Monday is two days old and perfectly current. Past a long weekend it is
+# worth saying; past a week the number is old enough that a reader should
+# be told before they act on it.
+GAUGE_LAG_NOTE_DAYS = 3
+GAUGE_LAG_WARN_DAYS = 7
+
+
+def reading_day(as_of, today=None):
+    """The observation's date, phrased for a reader, or None.
+
+    "today" and "yesterday" are spelled out because a date alone makes the
+    reader do the arithmetic, and the whole point is that they should not
+    have to.
+    """
+    try:
+        d = date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        return None
+    lag = gauge_lag(as_of, today)
+    if lag == 0:
+        return "today"
+    if lag == 1:
+        return "yesterday"
+    return f"{d:%a %-d %b}"
+
+
 def _gauge_tile(title, hero, unit, label, warm, track, scale, detail,
-                as_of, stale, note="", spark=""):
+                as_of, stale, note="", spark="", today=None):
     bits = "".join(f"<span>{html.escape(d)}</span>" for d in detail)
     aging = ('<span class="g-stale">last refresh failed</span>' if stale else "")
+    # A successful fetch of an old number gets its own mark. Without it the
+    # footer reads "as of 2026-10-20" in small grey text beside a hero
+    # number in large type, and the hero wins.
+    lag = gauge_lag(as_of, today)
+    if not stale and lag is not None and lag > GAUGE_LAG_NOTE_DAYS:
+        cls = "g-lag warn" if lag > GAUGE_LAG_WARN_DAYS else "g-lag"
+        aging += (f'<span class="{cls}">source {lag}d behind</span>')
+    # WHICH DAY this number is, next to the number itself. The date was in
+    # the footer all along, in small grey type beside a hero in large type,
+    # and a reading two days old was indistinguishable from a live one --
+    # for a tile that says "spot", which a reader takes to mean now. The
+    # lag mark does not cover this: it stays silent inside its tolerance,
+    # by design, so that a Friday close read on a Monday is not nagged
+    # about. Silence about the lag is not the same as silence about the
+    # date, and conflating them is what hid this.
+    when = reading_day(as_of, today)
+    dated = (f'<span class="g-when{"" if lag in (0, 1) else " back"}">'
+             f'{html.escape(when)}</span>') if when else ""
     return (
         f'<div class="gauge">'
         f'<div class="g-head">{html.escape(title)}</div>'
@@ -5535,6 +6105,7 @@ def _gauge_tile(title, hero, unit, label, warm, track, scale, detail,
         f'<i>{html.escape(unit)}</i>'
         f'<span class="g-band"><span class="g-dot '
         f'{"warm" if warm else "cool"}"></span>{html.escape(label)}</span></div>'
+        f'<div class="g-dateline">{dated}</div>'
         f'{track}'
         f'<div class="g-scale">{scale}</div>'
         f'<div class="g-detail">{bits}</div>'
@@ -5605,7 +6176,7 @@ def render_gauges(conn, today=None):
             detail=bits,
             spark=history("brent", lambda v: f"${v:,.2f}",
                           "Brent crude, spot"),
-            as_of=row["as_of"] or "unknown", stale=bool(row["stale"]),
+            as_of=row["as_of"] or "unknown", stale=bool(row["stale"]), today=today,
             note=("beyond the scale" if not (lo <= usd <= hi) else "")))
 
     row = rows.get("fear_greed")
@@ -5623,7 +6194,8 @@ def render_gauges(conn, today=None):
             spark=history("fear_greed", lambda v: f"{v:.0f}",
                           "CNN fear & greed", baseline=50.0,
                           baseline_label="50 neutral"),
-            as_of=row["as_of"] or "unknown", stale=bool(row["stale"])))
+            as_of=row["as_of"] or "unknown", stale=bool(row["stale"]),
+            today=today))
 
     row = rows.get("yield_spread")
     if row is not None and row["value"] is not None:
@@ -5642,7 +6214,7 @@ def render_gauges(conn, today=None):
             spark=history("yield_spread", lambda v: f"{v:+.0f} bp",
                           "10-year minus 2-year", baseline=0.0,
                           baseline_label="0 inversion"),
-            as_of=row["as_of"] or "unknown", stale=bool(row["stale"]),
+            as_of=row["as_of"] or "unknown", stale=bool(row["stale"]), today=today,
             note=("beyond the scale" if abs(bp) > GAUGE_SPREAD_DOMAIN else "")))
 
     if not tiles:
@@ -6026,10 +6598,15 @@ def main():
                     help="diagnostic: how much back history each gauge "
                          "payload already carries, which decides whether a "
                          "90-day line can be drawn now or has to accumulate")
+    ap.add_argument("--probe-edgar-block", action="store_true",
+                    help="diagnostic: whether the SEC is refusing the client, "
+                         "the host or the days; adopts nothing")
     ap.add_argument("--probe-brent", action="store_true",
                     help="diagnostic: which Brent candidate sources answer "
                          "from wherever this runs, and how fast -- adopts "
                          "nothing and writes nothing")
+    ap.add_argument("--selftest-gauges", action="store_true",
+                    help="check the gauge parsing and staleness logic offline")
     ap.add_argument("--probe-form4", metavar="ACCESSION",
                     help="diagnostic: print one Form 4's transactions as filed")
     ap.add_argument("--transition-cap", type=int, metavar="N",
@@ -6039,6 +6616,12 @@ def main():
     ap.add_argument("--rescore", action="store_true",
                     help="backfill significance onto events stored before the scale")
     args = ap.parse_args()
+
+    # Before the database and before the collector's User-Agent is required:
+    # these checks touch neither, and a test that cannot run without the
+    # whole program configured is a test nobody runs.
+    if args.selftest_gauges:
+        return selftest_gauges()
 
     conn = connect()
     signal_state.set_user_agent(USER_AGENT)
@@ -6102,6 +6685,8 @@ def main():
 
     if args.probe_gauges:
         return probe_gauges()
+    if args.probe_edgar_block:
+        return probe_edgar_block()
     if args.probe_brent:
         return probe_brent_sources()
     if args.probe_history:
@@ -6164,6 +6749,14 @@ def main():
 
     if args.backfill:
         days = business_days_back(args.backfill)
+        # Days the SEC refused earlier and has had time to publish since.
+        # Without this a late index is never asked for twice and the day is
+        # lost for good, which is a quieter failure than the loud one above.
+        late = [d for d in retry_days(conn) if d not in days]
+        if late:
+            print(f"re-asking {len(late)} day(s) previously unavailable: "
+                  f"{', '.join(str(d) for d in late)}")
+            days = sorted(set(days) | set(late))
     elif args.date:
         days = [datetime.strptime(args.date, "%Y-%m-%d").date()]
     else:
@@ -6175,11 +6768,33 @@ def main():
     # tally would read as noise where a single total reads as a symptom.
     report_degraded()
     if outcomes and all(o == "unavailable" for o in outcomes):
-        # One refused index is a publication gap; every index refused is us.
-        sys.exit(
-            "every daily index was refused. That is a blocked client, not a\n"
-            "timing gap -- check EDGAR_USER_AGENT and how often this is running."
-        )
+        # "Every day refused" has two causes and they are OPPOSITES. A
+        # blocked client cannot fetch anything. A publication lag refuses
+        # only the days the SEC has not published yet -- which is every day
+        # in a short backfill window whenever the lag is longer than the
+        # window. This asserted the first without ever testing for the
+        # second, and on 2026-12-11 it was the wrong one: a probe fetched
+        # month-old indexes fine while four consecutive trading days were
+        # refused. Three days of runs failed with a confident wrong reason.
+        #
+        # So the claim is now checked before it is made. One extra request,
+        # for a day old enough that the SEC has certainly published it.
+        control = control_index_day()
+        if index_serves(control):
+            print(
+                f"\nevery index in the window was refused, but {control} "
+                f"serves.\nThat is a PUBLICATION LAG, not a blocked client: "
+                f"the SEC answers 403\nfor an index it has not published, "
+                f"and the window asked only for days\nnewer than the lag. "
+                f"Nothing was collected; nothing is wrong with the client.",
+                flush=True)
+        else:
+            sys.exit(
+                f"every daily index was refused, including {control}, which\n"
+                f"the SEC has certainly published. That is a blocked client,\n"
+                f"not a timing gap -- check EDGAR_USER_AGENT and how often\n"
+                f"this is running."
+            )
 
     # Housekeeping every run, not on request. A score computed against a bad
     # denominator sat on the published dashboard reading 5,100% of the company
