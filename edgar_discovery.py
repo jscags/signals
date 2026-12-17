@@ -3458,11 +3458,39 @@ def selftest_gauges():
         ok("an unreadable date gives no lag rather than a wrong one",
            gauge_lag(junk, t) is None)
 
-    # -- a lagging source is marked, and NOT as a failed refresh ----------
     def tile(as_of, stale=False):
         return _gauge_tile("T", "1", "u", "l", False, "", "", [],
                            as_of=as_of, stale=stale, today=t)
 
+    # -- the number says WHICH DAY it is, at any lag -----------------------
+    # The case that prompted this: a page built on 2026-12-17 showing a
+    # Brent reading from 2026-12-15 under the word "spot", with nothing
+    # saying so. Two days is inside the lag mark's tolerance on purpose, so
+    # the mark stayed silent and the date lived in the footer in small grey
+    # type beside a hero number in large type.
+    ok("today's reading says today", reading_day("2026-11-02", t) == "today")
+    ok("yesterday is named, not dated",
+       reading_day("2026-11-01", t) == "yesterday")
+    ok("anything older is dated plainly",
+       reading_day("2026-10-30", t) == "Fri 30 Oct")
+    for junk in (None, "", "unknown", "not-a-date"):
+        ok("an unreadable date yields no dateline", reading_day(junk, t) is None)
+
+    two_days = tile("2026-10-31")
+    ok("a two-day-old reading states its date on the tile",
+       "Sat 31 Oct" in two_days)
+    ok("and that date sits in the reading, not the footnotes",
+       two_days.index("g-dateline") < two_days.index("g-foot"))
+    ok("while the lag mark still stays quiet at two days",
+       "g-lag" not in two_days)
+    ok("the dateline is emphasised once it is older than yesterday",
+       'g-when back' in two_days)
+    ok("and not emphasised when it is current",
+       'g-when back' not in tile("2026-11-02"))
+    ok("a current reading still says so rather than going blank",
+       ">today<" in tile("2026-11-02"))
+
+    # -- a lagging source is marked, and NOT as a failed refresh -------
     fresh = tile("2026-11-01")
     ok("a current reading carries no mark",
        "g-lag" not in fresh and "g-stale" not in fresh)
@@ -4913,6 +4941,17 @@ h1 {
   margin-left: 8px; color: var(--warm); border: 1px solid var(--warm);
   border-radius: 2px; padding: 0 4px;
 }
+/* Which day the number is, directly under the number. Sits in the reading,
+   not in the footnotes: a tile headed "spot" is taken to mean now, and the
+   date was previously only in small grey type below the chart. */
+.g-dateline { margin: -2px 0 6px; min-height: 14px; }
+.g-when {
+  font-family: "IBM Plex Mono", monospace; font-size: 11px;
+  letter-spacing: .04em; color: var(--muted);
+}
+/* Anything older than yesterday is named rather than merely dated, so the
+   reader does not have to work out how old it is. */
+.g-when.back { color: var(--ink); }
 /* A fetch that SUCCEEDED and returned an old reading. Deliberately not
    styled like .g-stale: a failed refresh and a lagging source call for
    different reactions, and drawing them alike is how an outage starts
@@ -6018,6 +6057,25 @@ GAUGE_LAG_NOTE_DAYS = 3
 GAUGE_LAG_WARN_DAYS = 7
 
 
+def reading_day(as_of, today=None):
+    """The observation's date, phrased for a reader, or None.
+
+    "today" and "yesterday" are spelled out because a date alone makes the
+    reader do the arithmetic, and the whole point is that they should not
+    have to.
+    """
+    try:
+        d = date.fromisoformat(as_of)
+    except (TypeError, ValueError):
+        return None
+    lag = gauge_lag(as_of, today)
+    if lag == 0:
+        return "today"
+    if lag == 1:
+        return "yesterday"
+    return f"{d:%a %-d %b}"
+
+
 def _gauge_tile(title, hero, unit, label, warm, track, scale, detail,
                 as_of, stale, note="", spark="", today=None):
     bits = "".join(f"<span>{html.escape(d)}</span>" for d in detail)
@@ -6029,6 +6087,17 @@ def _gauge_tile(title, hero, unit, label, warm, track, scale, detail,
     if not stale and lag is not None and lag > GAUGE_LAG_NOTE_DAYS:
         cls = "g-lag warn" if lag > GAUGE_LAG_WARN_DAYS else "g-lag"
         aging += (f'<span class="{cls}">source {lag}d behind</span>')
+    # WHICH DAY this number is, next to the number itself. The date was in
+    # the footer all along, in small grey type beside a hero in large type,
+    # and a reading two days old was indistinguishable from a live one --
+    # for a tile that says "spot", which a reader takes to mean now. The
+    # lag mark does not cover this: it stays silent inside its tolerance,
+    # by design, so that a Friday close read on a Monday is not nagged
+    # about. Silence about the lag is not the same as silence about the
+    # date, and conflating them is what hid this.
+    when = reading_day(as_of, today)
+    dated = (f'<span class="g-when{"" if lag in (0, 1) else " back"}">'
+             f'{html.escape(when)}</span>') if when else ""
     return (
         f'<div class="gauge">'
         f'<div class="g-head">{html.escape(title)}</div>'
@@ -6036,6 +6105,7 @@ def _gauge_tile(title, hero, unit, label, warm, track, scale, detail,
         f'<i>{html.escape(unit)}</i>'
         f'<span class="g-band"><span class="g-dot '
         f'{"warm" if warm else "cool"}"></span>{html.escape(label)}</span></div>'
+        f'<div class="g-dateline">{dated}</div>'
         f'{track}'
         f'<div class="g-scale">{scale}</div>'
         f'<div class="g-detail">{bits}</div>'
