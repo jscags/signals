@@ -638,6 +638,10 @@ def main():
     ap.add_argument("--out", default="docs/calls.html")
     ap.add_argument("--summary", default="docs/calls_summary.json",
                     help="small JSON the main Signals page reads")
+    ap.add_argument("--detail", action="store_true",
+                    help="print one line per call, with its grade and why")
+    ap.add_argument("--since", metavar="YYYY-MM-DD",
+                    help="with --detail, only calls made on or after this date")
     ap.add_argument("--check", action="store_true", help="validate only")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--fetch", action="store_true",
@@ -677,6 +681,23 @@ def main():
     if cal:
         print(f"  calibration: {cal['expected']:.1f} expected, "
               f"{cal['actual']:.0f} actual, brier {cal['brier']:.3f}")
+    if args.detail:
+        # One line per call. The headline counts say how many hit; they do
+        # not say WHICH, and "32 hits" is not a reviewable claim. Without
+        # this the only way to check a particular call was to open the
+        # rendered page, which is awkward from a CI log and impossible
+        # from a pipe.
+        shown = [g for g in graded
+                 if not args.since or g["made"] >= args.since]
+        print(f"\n{len(shown)} call(s)"
+              + (f" made on or after {args.since}" if args.since else "")
+              + ":")
+        for g in sorted(shown, key=lambda g: (g["made"], g["id"])):
+            why = g["grades"][g.get("basis", "close")
+                              if g["test"] != "manual" else "close"][1]
+            print(f"  {g['made']}  {g['headline']:<9} {g['category']:<12}"
+                  f" {g['ticker']:<5} {g['say'][:52]:<52}"
+                  + (f"  {why}" if why else ""))
     print("wrote", render(graded, conn, args.out))
     print("wrote", write_summary(graded, conn, args.summary))
     return 0
