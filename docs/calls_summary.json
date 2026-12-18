@@ -1,8 +1,8 @@
 {
- "built": "2026-12-18T02:34",
+ "built": "2026-12-18T05:22",
  "through": "2026-12-17",
- "n": 69,
- "open": 6,
+ "n": 97,
+ "open": 33,
  "unpriced": 0,
  "categories": [
   {
@@ -48,9 +48,9 @@
   {
    "category": "conditional",
    "label": "If-then reasoning",
-   "rate": 0.0,
-   "graded": 3,
-   "hits": 0,
+   "rate": 0.25,
+   "graded": 4,
+   "hits": 1,
    "misses": 3
   },
   {
@@ -72,17 +72,17 @@
   {
    "by": "2026-12-07",
    "ticker": "-",
-   "say": "Done with catalysts until Fed nerves around Dec 7; the worst is over"
+   "say": "If ANT holds its bottom, AVGO's bottom is in"
   },
   {
    "by": "2026-12-07",
    "ticker": "-",
-   "say": "If ANT holds its bottom, AVGO's bottom is in"
+   "say": "Done with catalysts until Fed nerves around Dec 7; the worst is over"
   },
   {
-   "by": "2026-12-31",
-   "ticker": "NVDA",
-   "say": "NVDA probably crawls back to 200 by year end"
+   "by": "2026-12-14",
+   "ticker": "ORCL",
+   "say": "Oracle's report should show balance-sheet improvement"
   }
  ]
 }
