@@ -305,6 +305,29 @@ h1 {
   margin-left: 8px; color: var(--warm); border: 1px solid var(--warm);
   border-radius: 2px; padding: 0 4px;
 }
+/* Which day the number is, directly under the number. Sits in the reading,
+   not in the footnotes: a tile headed "spot" is taken to mean now, and the
+   date was previously only in small grey type below the chart. */
+.g-dateline { margin: -2px 0 6px; min-height: 14px; }
+.g-when {
+  font-family: "IBM Plex Mono", monospace; font-size: 11px;
+  letter-spacing: .04em; color: var(--muted);
+}
+/* Anything older than yesterday is named rather than merely dated, so the
+   reader does not have to work out how old it is. */
+.g-when.back { color: var(--ink); }
+/* A fetch that SUCCEEDED and returned an old reading. Deliberately not
+   styled like .g-stale: a failed refresh and a lagging source call for
+   different reactions, and drawing them alike is how an outage starts
+   reading as reassurance. Muted at a few days, warm past a week. */
+.g-lag {
+  margin-left: 8px; color: var(--muted); border: 1px dotted var(--rule);
+  border-radius: 2px; padding: 0 4px;
+  /* The footer is narrow and this phrase was breaking across two lines
+     mid-sentence, with the border torn in half around it. */
+  white-space: nowrap; display: inline-block;
+}
+.g-lag.warn { color: var(--warm); border-color: var(--warm); }
 /* ---- 90-day lines ---- */
 /* The line is recessive on purpose: the hero number is the headline and this
    is the shape behind it. Only the current point wears the accent. */
@@ -476,7 +499,7 @@ table.c td.n { text-align:right; font-variant-numeric:tabular-nums;
 </head><body><div class="wrap">
 <h1>Call ledger</h1>
 <p class="meta">69 calls &nbsp;·&nbsp; 6 open &nbsp;·&nbsp;
-prices through 2026-12-16 &nbsp;·&nbsp; built 2026-12-17 03:25
+prices through 2026-12-17 &nbsp;·&nbsp; built 2026-12-18 02:34
 &nbsp;·&nbsp; <a href="index.html">Signals</a></p>
 <p class="c-note">Dated calls from a daily market newsletter, entered once on the
 day they first appeared and graded against prices afterward. Manual grades
