@@ -65,5 +65,33 @@ jobs:
           git commit -m "calls: $(date -u +%Y-%m-%d)"
           # The discovery workflow also pushes to this branch; rebase rather
           # than fail if it landed first.
-          git pull --rebase
+          #
+          # Both files here are GENERATED from calls.json and prices, so an
+          # upstream copy of them is by definition older than the one this
+          # run just produced. Git cannot know that and tries to merge two
+          # rendered HTML files line by line, which conflicts every time the
+          # other workflow lands first -- that is what has been failing this
+          # step and leaving the scored page unpublished.
+          #
+          # On conflict, keep the version just generated. During a rebase the
+          # commit being replayed is "theirs", so --theirs is ours.
+          if ! git pull --rebase; then
+            stuck=$(git diff --name-only --diff-filter=U | sort)
+            allowed=$(printf '%s\n' docs/calls.html docs/calls_summary.json | sort)
+            # Only the generated pair may be resolved this way. A conflict in
+            # anything else is real and must stop the run rather than be
+            # guessed at -- silently keeping one side of calls.json would
+            # discard hand-entered calls.
+            if [ -n "$stuck" ] && [ -z "$(comm -23 <(printf '%s\n' "$stuck") <(printf '%s\n' "$allowed"))" ]; then
+              echo "regenerated files conflicted; keeping this run's copies:"
+              echo "$stuck"
+              git checkout --theirs -- $stuck
+              git add -- $stuck
+              GIT_EDITOR=true git rebase --continue
+            else
+              echo "::error::unexpected rebase conflict, not auto-resolving: $stuck"
+              git rebase --abort
+              exit 1
+            fi
+          fi
           git push
