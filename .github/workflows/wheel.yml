@@ -11,8 +11,8 @@ on:
         description: 'Watchlist (your step 1)'
         default: 'TQQQ,SOXL,SPXL'
       drop:
-        description: 'Red-day threshold, percent'
-        default: '5'
+        description: 'One red-day threshold for all (blank = each fund own)'
+        default: ''
       clouds:
         description: 'EMA cloud pairs'
         default: '5/12,34/50'
@@ -41,5 +41,5 @@ jobs:
           fi
           python3 wheel.py --report \
             --tickers "${TICKERS:-TQQQ,SOXL,SPXL}" \
-            --drop "${DROP:-5}" \
+            ${DROP:+--drop "$DROP"} \
             --clouds "${CLOUDS:-5/12,34/50}"

@@ -4,7 +4,7 @@
 Two alerts, answering different questions:
 
   BUY SIGNAL  the rule in wheel.py held: both EMA clouds green and a red day
-              of 5% or more. One issue per qualifying session.
+              past the fund's threshold (wheel.DROP_PCT_BY_TICKER). One issue per qualifying session.
   DIP         the price crossed a depth band below its 20-session high.
               Says nothing about the trend.
 
@@ -212,13 +212,15 @@ def track_record(ticker, path="wheel_findings.json"):
 
 
 def setup_body(ticker, row, latest):
+    import wheel
     late = "" if row["day"] == latest["day"] else (
         f"\n**This is late.** The signal was {row['day']}; the newest session "
         f"is {latest['day']}, closing at {latest['close']:,.2f}.\n")
     return "\n".join([
         f"**{ticker} met the setup rule on {row['day']}.**",
         late,
-        f"- closed `{row['close']:,.2f}`, {row['move']:+.2f}% on the day",
+        f"- closed `{row['close']:,.2f}`, {row['move']:+.2f}% on the day "
+        f"({ticker} needs −{wheel.drop_for(ticker):g}% or worse)",
         "- both EMA clouds (5/12 and 34/50) green",
         "",
         "Next, at your broker: open the chain about 30 days out, find a "
@@ -271,7 +273,7 @@ def check_ticker(conn, ticker, bars, send):
               f"drawdown here is a corporate action, not a price move")
         return 0
 
-    rows = wheel.evaluate(bars)
+    rows = wheel.evaluate(bars, drop_pct=wheel.drop_for(ticker))
     print(f"{ticker}: buy signal {rows[-1]['day']}: {rows[-1]['why']}")
     for row in pending_setups(conn, ticker, rows):
         url = send(f"BUY SIGNAL: {ticker} is set up "
@@ -339,7 +341,8 @@ def replay(tickers, price_db=None, since=None):
         bars = wheel.load_bars(prices, ticker)
         days = [b[0] for b in bars]
         dd = dips.drawdowns([float(b[4]) for b in bars])
-        setups = [r["day"] for r in wheel.evaluate(bars) if r["qualifies"]]
+        setups = [r["day"] for r in wheel.evaluate(
+            bars, drop_pct=wheel.drop_for(ticker)) if r["qualifies"]]
         conn = sqlite3.connect(":memory:")
         ensure(conn)
         fired = []
@@ -467,6 +470,17 @@ def selftest():
         n = len(sent)
         check_ticker(conn, "S", bars_to([-50]), send)
         ok("a split-like gap sends neither alert", len(sent) == n)
+        for tk, move, want in (("SPXL", -3.1, 1), ("SPXL", -2.9, 0),
+                               ("TQQQ", -4.1, 1), ("TQQQ", -3.9, 0),
+                               ("SOXL", -5.1, 1), ("SOXL", -4.9, 0)):
+            one = sqlite3.connect(":memory:")
+            ensure(one)
+            one.executescript(conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='dip_profile'"
+                ).fetchone()[0])
+            before = len(buys())
+            check_ticker(one, tk, bars_to([move]), send)
+            ok(f"{tk} at {move}% sends {want}", len(buys()) - before == want)
 
     # Evidence must state thinness rather than quote four episodes plainly.
     conn.execute("INSERT INTO dip_profile VALUES"

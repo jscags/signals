@@ -46,6 +46,19 @@ CLOUDS = ((5, 12), (34, 50))
 # 3x fund is the difference between a common event and a rare one, and that
 # changes how often capital is deployed more than any other single choice.
 DROP_PCT = 5.0
+# Per fund, because all three are 3x but the indexes under them are not equally
+# jumpy: at 5% SOXL signalled 25 times in two years and SPXL once. Set on
+# 2026-12-22 from how often each fires, NOT from which did best -- `--report`
+# prints that study, and the samples are too small to choose on.
+DROP_PCT_BY_TICKER = {"SOXL": 5.0, "TQQQ": 4.0, "SPXL": 3.0}
+
+
+def drop_for(ticker, override=None):
+    """The red-day threshold for a fund: an explicit override, its own
+    setting, or the default."""
+    if override is not None:
+        return override
+    return DROP_PCT_BY_TICKER.get(ticker, DROP_PCT)
 
 
 def ema(closes, span):
@@ -191,7 +204,7 @@ def load_bars(conn, ticker):
         " WHERE ticker = ? AND close > 0 ORDER BY day", (ticker,)).fetchall()
 
 
-def report(tickers, clouds=CLOUDS, drop_pct=DROP_PCT):
+def report(tickers, clouds=CLOUDS, drop_pct=None):
     """Today's state and how often this fired, for the whole watchlist.
 
     The frequency is the number that decides whether the process is tradeable
@@ -204,7 +217,7 @@ def report(tickers, clouds=CLOUDS, drop_pct=DROP_PCT):
     fetched, cached, failed = market_data.refresh(conn, list(tickers))
     print(f"\nprices: {fetched} fetched, {cached} cached, {failed} failed\n")
 
-    print(f"clouds {clouds}   drop {drop_pct:g}%")
+    print(f"clouds {clouds}")
     print("=" * 72)
     any_rows = False
     for ticker in tickers:
@@ -214,8 +227,9 @@ def report(tickers, clouds=CLOUDS, drop_pct=DROP_PCT):
             print(f"\n{ticker}: NO PRICE DATA -- not 'no setup', no data")
             continue
         any_rows = True
-        rows = evaluate(bars, clouds, drop_pct)
-        state = latest_state(bars, clouds, drop_pct)
+        drop = drop_for(ticker, drop_pct)
+        rows = evaluate(bars, clouds, drop)
+        state = latest_state(bars, clouds, drop)
         judged = [r for r in rows if r["clouds_green"] is not None]
         hits = [r for r in rows if r["qualifies"]]
         span = f"{bars[0][0]} .. {bars[-1][0]}"
@@ -225,7 +239,7 @@ def report(tickers, clouds=CLOUDS, drop_pct=DROP_PCT):
         green = sum(1 for r in judged if r["clouds_green"])
         print(f"  clouds green on {green}/{len(judged)} "
               f"({green / len(judged) * 100:.0f}%)")
-        print(f"  qualifying days: {len(hits)}", end="")
+        print(f"  qualifying days at -{drop:g}%: {len(hits)}", end="")
         if judged:
             print(f"  (one every {len(judged) / len(hits):.0f} sessions)"
                   if hits else "  -- the rule never fired")
@@ -410,6 +424,11 @@ def selftest():
        (last["move"] < 0) and (last["intraday"] > 0))
     ok("and the open travels with the row", last["open"] == 90.0)
 
+    ok("each fund has its own threshold", (drop_for("SOXL"), drop_for("TQQQ"),
+                                            drop_for("SPXL")) == (5.0, 4.0, 3.0))
+    ok("an unlisted fund gets the default", drop_for("UPRO") == DROP_PCT)
+    ok("and an explicit value beats both", drop_for("SPXL", 7.0) == 7.0)
+
     print(f"wheel selftest: {checks} checks passed")
     return 0
 
@@ -422,8 +441,9 @@ def main():
                          "often the rule has fired")
     ap.add_argument("--tickers", default="TQQQ,SOXL,SPXL",
                     help="comma-separated watchlist (your step 1)")
-    ap.add_argument("--drop", type=float, default=DROP_PCT,
-                    help="the red-day threshold in percent")
+    ap.add_argument("--drop", type=float, default=None,
+                    help="one red-day threshold for every ticker, instead of "
+                         "each fund's own")
     ap.add_argument("--clouds", default="5/12,34/50",
                     help="EMA cloud pairs, e.g. 5/12,34/50")
     args = ap.parse_args()

@@ -142,7 +142,7 @@ def migrate_wheel_state(conn):
     conn.commit()
 
 
-def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=wheel.DROP_PCT,
+def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=None,
                   price_db=None):
     """Recompute each ticker's verdict from fresh prices. Returns the rows.
 
@@ -169,7 +169,8 @@ def refresh_state(conn, tickers, clouds=wheel.CLOUDS, drop_pct=wheel.DROP_PCT,
                    "sessions": 0, "status": "NO PRICE DATA",
                    "updated_at": now}
         else:
-            state = wheel.latest_state(bars, clouds, drop_pct)
+            state = wheel.latest_state(bars, clouds,
+                                       wheel.drop_for(ticker, drop_pct))
             row = {"ticker": ticker, "as_of": state["day"],
                    "close": state["close"], "open_price": state["open"],
                    "intraday_pct": state["intraday"], "move_pct": state["move"],
@@ -816,7 +817,8 @@ def render_card(row):
     opened, intra = g("open_price"), g("intraday_pct")
     verdict = "SET UP" if qualifies else "waiting"
     cls = "w-card set" if qualifies else "w-card"
-    rows = [("close", f"${close:,.2f}" if close else "—"),
+    rows = [("buy signal at", f"−{wheel.drop_for(ticker):g}% day, clouds green"),
+            ("close", f"${close:,.2f}" if close else "—"),
             ("open", f"${opened:,.2f}" if opened else "—"),
             # Close against THAT session's open. Labelled "vs open" rather
             # than folded in beside "last session", which is close against
@@ -840,7 +842,7 @@ def render_card(row):
 
 
 def write_page(conn, path="docs/wheel.html", clouds=wheel.CLOUDS,
-               drop_pct=wheel.DROP_PCT):
+               drop_pct=None):
     migrate_wheel_state(conn)
     rows = conn.execute(
         "SELECT * FROM wheel_state"
@@ -865,7 +867,7 @@ def write_page(conn, path="docs/wheel.html", clouds=wheel.CLOUDS,
         '<li class="done">Pick 2–3 leveraged ETFs — your list, below</li>'
         f'<li class="done">Both EMA clouds green ({ed.html.escape(cloud_text)})'
         '</li>'
-        f'<li class="done">A {drop_pct:g}% red day</li>'
+        f'<li class="done">A red day past each fund\'s threshold</li>'
         '<li>Open the chain 30 days out — <b>your broker</b></li>'
         '<li>Find a strike paying ~5% — <b>your broker</b></li>'
         '<li>Sell the cash-secured put — <b>your broker</b></li>'
@@ -887,7 +889,7 @@ def write_page(conn, path="docs/wheel.html", clouds=wheel.CLOUDS,
 <style>{ed.CSS}{WHEEL_CSS}{THESIS_CSS}{SLIDER_CSS}</style>
 </head><body><div class="wrap">
 <h1>Setups</h1>
-<p class="meta">{n_set} of {len(rows)} set up &nbsp;·&nbsp; clouds {ed.html.escape(cloud_text)} &nbsp;·&nbsp; red day {drop_pct:g}% &nbsp;·&nbsp; built {datetime.now().strftime("%Y-%m-%d %H:%M")} &nbsp;·&nbsp; <a href="index.html">EDGAR discovery</a></p>
+<p class="meta">{n_set} of {len(rows)} set up &nbsp;·&nbsp; clouds {ed.html.escape(cloud_text)} &nbsp;·&nbsp; built {datetime.now().strftime("%Y-%m-%d %H:%M")} &nbsp;·&nbsp; <a href="index.html">EDGAR discovery</a></p>
 {gauges}
 <p class="w-note"><b>This page does steps 1–3, 8 and 9 only.</b> It cannot
 quote a strike or a premium: the price feed's free tier refuses a live
@@ -924,7 +926,7 @@ def check_placed(panels, doc):
 
 
 def write_merged(conn, path="docs/index.html", clouds=wheel.CLOUDS,
-                 drop_pct=wheel.DROP_PCT, window_days=14, cap=None):
+                 drop_pct=None, window_days=14, cap=None):
     """One page: leveraged-ETF state on top, EDGAR transitions beneath.
 
     The dashboard body comes from edgar_discovery rather than being rebuilt
@@ -1007,7 +1009,7 @@ def main():
     ap.add_argument("--out", default="docs/wheel.html")
     ap.add_argument("--tickers", default="TQQQ,SOXL,SPXL")
     ap.add_argument("--clouds", default="5/12,34/50")
-    ap.add_argument("--drop", type=float, default=wheel.DROP_PCT)
+    ap.add_argument("--drop", type=float, default=None)
     ap.add_argument("--merge", action="store_true",
                     help="write ONE page carrying both lanes")
     ap.add_argument("--no-refresh", action="store_true",
@@ -1107,6 +1109,9 @@ def selftest():
             "last_qualified": None, "qualified_count": 1, "sessions": 100,
             "status": "OK", "updated_at": "now"}
     card = render_card(base)
+    ok("the card states the fund's own threshold",
+       "−3% day" in render_card(dict(base, ticker="SPXL"))
+       and "−4% day" in render_card(dict(base, ticker="TQQQ")))
     ok("the open is on the card", "$90.00" in card)
     ok("and the close still is", "$96.00" in card)
     ok("vs open is labelled as its own row", "vs open" in card)
