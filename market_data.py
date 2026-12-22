@@ -112,8 +112,18 @@ CREATE TABLE IF NOT EXISTS price_meta (
 """
 
 
+# Waits after a 429. The limit is per minute and per KEY, and two workflows
+# share the key, so each can keep its own pace and still be refused when they
+# overlap. That cost SPXL its alerts for a day before this retried.
+RATE_LIMIT_WAITS = (30, 45, 60, 60, 60)
+
+
 class PriceError(RuntimeError):
     """A fetch or parse that produced nothing usable."""
+
+
+class RateLimited(PriceError):
+    """The feed said 429. The only failure here that waiting fixes."""
 
 
 def connect(path=None):
@@ -218,7 +228,7 @@ def _get(url, accept):
         # that silently records every ticker as unavailable because it went
         # too fast would report a coverage problem that is really a pacing bug.
         if exc.code == 429:
-            raise PriceError("rate limited (429) -- the pace is too fast") from exc
+            raise RateLimited("rate limited (429) -- the pace is too fast") from exc
         raise PriceError(f"HTTP {exc.code}") from exc
     except (urllib.error.URLError, OSError) as exc:
         raise PriceError(str(exc)) from exc
@@ -269,6 +279,17 @@ def _note(conn, ticker, status, bars=None, note=""):
          datetime.now().isoformat(timespec="seconds"), note))
 
 
+def _fetch_patiently(ticker, verbose=True):
+    for wait in RATE_LIMIT_WAITS:
+        try:
+            return fetch_prices(ticker)
+        except RateLimited:
+            if verbose:
+                print(f"  {ticker}: rate limited, waiting {wait}s", flush=True)
+            time.sleep(wait)
+    return fetch_prices(ticker)
+
+
 def refresh(conn, tickers, max_age_days=3, pace=REQUEST_PACE, verbose=True):
     """Fetch each ticker once. Returns (fetched, cached, failed) counts.
 
@@ -287,7 +308,7 @@ def refresh(conn, tickers, max_age_days=3, pace=REQUEST_PACE, verbose=True):
                 cached += 1
                 continue
         try:
-            bars = fetch_prices(ticker)
+            bars = _fetch_patiently(ticker, verbose)
         except PriceError as exc:
             # Recorded, not skipped. An unpriceable ticker has to stay
             # countable or every result silently becomes survivors-only.
