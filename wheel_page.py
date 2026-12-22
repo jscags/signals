@@ -318,7 +318,7 @@ def refresh_dips(conn, tickers, price_db=None):
         days = [b[0] for b in bars]
         closes = [float(b[4]) for b in bars]
         for row in dips.profile(days, closes,
-                                 depths=dips.SLIDER_DEPTHS):
+                                 depths=dips.PROFILE_DEPTHS):
             for horizon, h in row["horizons"].items():
                 conn.execute(
                     "INSERT OR REPLACE INTO dip_profile (ticker, depth,"
@@ -433,8 +433,11 @@ def render_dips(conn):
     by = {}
     span = ("?", "?")
     for r in rows:
-        by.setdefault((r["ticker"], r["depth"]), {})[r["horizon"]] = r
         span = (r["window_first"], r["window_last"])
+        # The alert bands only. The slider's finer grid lives in the same
+        # table, and listing it here made this 87 rows long.
+        if r["depth"] in dips.DEPTHS:
+            by.setdefault((r["ticker"], r["depth"]), {})[r["horizon"]] = r
 
     horizons = sorted({r["horizon"] for r in rows})
     head = "".join(f"<th>{h}d</th>" for h in horizons)

@@ -2508,6 +2508,10 @@ def run_day(conn, day, tickers, limit=None):
 
         if limit is not None and n_docs >= limit:
             print(f"  (stopped at --limit {limit}; index had {len(rows)} filings)")
+            # Not "ok": there is more of this day to collect. Two days sat at
+            # 40 filings out of 600, marked complete, because a manual run hit
+            # its limit and nothing ever went back for the rest.
+            status = "partial"
             break
         listed = tickers.get(row["cik"])
         is_form4 = row["form_type"] == "4"
@@ -2592,7 +2596,7 @@ def run_day(conn, day, tickers, limit=None):
     print(f"{day}  {len(rows):,} filings in index, {n_candidates} of interest, "
           f"{n_docs} processed, {n_events} events{why}"
           + (f", {n_refused} refused" if n_refused else "")
-          + ("  [partial: refused]" if status == "partial" else ""))
+          + ("  [partial]" if status == "partial" else ""))
     return "ok"
 
 
@@ -3547,6 +3551,16 @@ def selftest_gauges():
     ok("a day since collected is NOT asked for again",
        recent not in retry_days(_rc))
 
+    _log(recent.isoformat(), "partial")
+    ok("a day cut short by a limit is asked for again",
+       recent in retry_days(_rc))
+    # older is logged, so a business day between it and today with no row is
+    # a day whose run died before recording anything.
+    ok("a day with no record at all is asked for too",
+       _back(3) in retry_days(_rc))
+    ok("but days before the log began are not",
+       all(d >= older for d in retry_days(_rc)))
+
     stale_day = t0 - timedelta(days=45)
     _log(stale_day.isoformat(), "index_unavailable")
     _rc.commit()
@@ -3957,37 +3971,34 @@ def index_serves(day):
 
 
 def retry_days(conn, within_days=10, cap=8):
-    """Days recorded unavailable that were never collected since.
+    """Recent business days that were not fully collected, oldest first.
 
-    The SEC publishes a late index days after the fact, and a window that
-    only looks at the last three business days never looks at those days
-    again -- they become a permanent hole in the record rather than a gap
-    that fills itself. These are re-asked, oldest first, bounded so a long
-    outage cannot turn one run into hundreds of requests.
+    The window only covers the last three business days, so a day it misses
+    is never looked at again unless it is asked for here. Three ways to miss:
 
-    `within_days` is short on purpose. A market holiday is a weekday with
-    no index and answers 403 forever -- indistinguishable from "not
-    published yet" by status alone -- so every holiday would otherwise be
-    re-asked once a run until it aged out. Ten days is long enough for a
-    genuinely late index and short enough that a holiday costs a handful of
-    requests rather than a month of them. The cost of the bound is that an
-    index published more than ten days late is never picked up; run_log
-    still records it as unavailable, so it stays visible.
+      index_unavailable   the SEC had not published it, or refused us
+      partial             a limit or a run of refusals stopped it part-way
+      no row at all       the run died before saving anything. 2026-12-09
+                          and -10 were lost exactly this way: every run
+                          failed, so nothing recorded that they were missing.
+
+    `within_days` is short on purpose. A market holiday answers 403 forever,
+    indistinguishable by status from "not published yet", and would otherwise
+    be re-asked every run until it aged out. The cost is that a gap longer
+    than ten days needs a manual backfill.
     """
-    floor = (market_today() - timedelta(days=within_days)).isoformat()
-    rows = conn.execute(
-        "SELECT run_date FROM run_log WHERE source = 'edgar_daily'"
-        " AND status = 'index_unavailable' AND run_date >= ?"
-        " GROUP BY run_date"
-        " HAVING SUM(status = 'ok') = 0"
-        " ORDER BY run_date", (floor,)).fetchall()
+    today = market_today()
+    status = dict(conn.execute(
+        "SELECT run_date, status FROM run_log WHERE source = 'edgar_daily'"))
+    if not status:
+        return []               # a fresh database has no gaps, only a start
+    first = min(status)
     out = []
-    for (stamp,) in rows:
-        try:
-            day = date.fromisoformat(stamp)
-        except ValueError:
-            continue
-        if day.weekday() < 5:
+    for back in range(within_days, 0, -1):
+        day = today - timedelta(days=back)
+        stamp = day.isoformat()
+        if day.weekday() < 5 and stamp >= first and status.get(stamp) in (
+                None, "index_unavailable", "partial"):
             out.append(day)
     return out[:cap]
 
@@ -6754,7 +6765,7 @@ def main():
         # lost for good, which is a quieter failure than the loud one above.
         late = [d for d in retry_days(conn) if d not in days]
         if late:
-            print(f"re-asking {len(late)} day(s) previously unavailable: "
+            print(f"re-asking {len(late)} day(s) not fully collected: "
                   f"{', '.join(str(d) for d in late)}")
             days = sorted(set(days) | set(late))
     elif args.date:

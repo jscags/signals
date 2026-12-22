@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Open a GitHub issue when a watched ETF crosses a dip threshold.
+"""Open a GitHub issue when a watched ETF is set up, or dips.
 
-THE ONLY HARD PART IS NOT SENDING IT TWICE
-------------------------------------------
-A selloff is not an instant, it is a fortnight. A ticker that falls 9% below
-its 20-day high stays below it for days, and a naive check that fires
-whenever `drawdown >= threshold` opens an issue every morning until the dip
-ends. Three such alerts and the channel is noise; ten and it is muted, which
-is strictly worse than having built nothing.
+Two alerts, answering different questions:
 
-So firing is stateful. Each (ticker, depth) records the day it last fired,
-and will not fire again until the name has climbed back out of that band and
-a cooldown has passed. The state lives in the collection database, which is
-committed, so it survives the runner being destroyed between runs -- an
-in-memory guard would reset every morning and alert every morning.
+  BUY SIGNAL  the rule in wheel.py held: both EMA clouds green and a red day
+              of 5% or more. One issue per qualifying session.
+  DIP         the price crossed a depth band below its 20-session high.
+              Says nothing about the trend.
+
+NOT SENDING A DIP TWICE, AND NOT GOING QUIET
+--------------------------------------------
+A selloff is a fortnight, not an instant, so a check that fires whenever
+`drawdown >= band` opens an issue every morning until the dip ends. The first
+version solved that by staying silent until the fund was back within 2% of
+its high. In a long decline that never happens: SOXL alerted on 2026-10-27
+and then said nothing for two months, through a fall to -71% and a full
+rebound. See decide() for the rule that replaced it.
 
 WHAT IT DOES NOT DO
 -------------------
-It does not tell you to buy anything. The issue body carries the depth, what
-followed dips that deep historically, the sample size behind that, and the
-worst case -- which in this window is a further 40-50% inside three weeks.
-A notification that said "SOXL dip, buy" would be asserting something this
-repo has measured and failed to find.
+It does not tell you to buy anything. Each issue carries what this repo has
+measured about the signal, including that neither one has beaten simply
+owning the fund.
 """
 
 import json
@@ -29,14 +29,14 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import dips
 
 SCHEMA = """
--- One row per (ticker, depth) that has ever fired. `armed` is the guard: it
--- goes false when an alert fires and true again once the name climbs back
--- above the band, so a long slide produces one alert rather than one a day.
+-- One row per (ticker, depth) that has ever fired. The most recent row per
+-- ticker is what decide() measures from. `armed` is left over from the first
+-- version and is no longer read.
 CREATE TABLE IF NOT EXISTS dip_alert_state (
     ticker     TEXT NOT NULL,
     depth      REAL NOT NULL,
@@ -47,9 +47,19 @@ CREATE TABLE IF NOT EXISTS dip_alert_state (
     updated_at TEXT,
     PRIMARY KEY (ticker, depth)
 );
+-- One row per buy signal sent, so a session is never announced twice.
+CREATE TABLE IF NOT EXISTS setup_alert_state (
+    ticker     TEXT NOT NULL,
+    day        TEXT NOT NULL,
+    issue_url  TEXT,
+    updated_at TEXT,
+    PRIMARY KEY (ticker, day)
+);
 """
 
-REARM_MARGIN = 1.0      # percent back above the band before it can fire again
+# How many sessions back an unsent buy signal is still worth sending. More
+# than one, so a failed run delays a signal rather than losing it.
+SETUP_LOOKBACK = 3
 API = "https://api.github.com"
 
 
@@ -57,60 +67,67 @@ def ensure(conn):
     conn.executescript(SCHEMA)
 
 
-def decide(conn, ticker, drawdown, depths=dips.DEPTHS, today=None):
-    """Which depth, if any, should fire for this ticker right now.
+def decide(conn, ticker, series, depths=dips.DEPTHS):
+    """Which band, if any, should fire for this ticker right now.
 
-    One alert per EPISODE, with escalation allowed. A selloff is a fortnight,
-    not an instant, so the model is:
+    `series` is [(day, drawdown)], oldest first. Fires when a band is crossed
+    and any of these holds:
 
-      * nothing fired yet and a band is crossed   -> fire
-      * already fired and it gets DEEPER          -> fire; it got worse,
-                                                     which is news
-      * same band, or any shallower one           -> silent, including the
-                                                     entire climb back out
-      * recovered above the shallowest band       -> episode over, re-arm
+      * nothing has ever fired for this ticker
+      * the band is DEEPER than the last one that fired
+      * it is a NEW LEG: since the last alert the fund recovered to half that
+        band or better, and has now fallen back through it
 
-    The shallower-on-the-way-up case is the one that quietly ruins an alert
-    channel. A fall to -13% that bounces back to -4% would otherwise fire
-    -8%, then -5%, then -3%, in succession, while the thing was RECOVERING.
+    The last rule is what keeps a climb out silent without needing a full
+    recovery. On the way up, today is always the shallowest reading so far,
+    so it can never be twice as deep as the best one.
 
-    The reason is returned even when nothing fires, because "why was I not
-    told" is the question a quiet alerting system eventually has to answer.
+    The best reading comes from the price series rather than from stored
+    state, so a run that never happened cannot leave a gap in it. The reason
+    is returned even when nothing fires, because "why was I not told" is the
+    question a quiet alerting system eventually has to answer.
     """
-    today = (today or date.today()).isoformat()
-    if drawdown is None:
+    series = [(d, v) for d, v in series if v is not None]
+    if not series:
         return None, "no drawdown computed"
+    now = series[-1][1]
+    matched = [d for d in depths if now >= d]
+    if not matched:
+        return None, f"-{now:.1f}%, no band crossed"
+    deepest = max(matched)
 
-    floor = min(depths)
     row = conn.execute(
         "SELECT depth, last_fired FROM dip_alert_state WHERE ticker = ?"
-        " AND armed = 0 ORDER BY depth DESC", (ticker,)).fetchone()
-    active = row[0] if row else None
+        " AND last_fired IS NOT NULL ORDER BY last_fired DESC, depth DESC",
+        (ticker,)).fetchone()
+    if row is None:
+        return deepest, f"crossed -{deepest:g}% (now -{now:.1f}%)"
+    last, fired_on = row
+    if deepest > last:
+        return deepest, (f"deepened from -{last:g}% to -{deepest:g}% "
+                         f"(now -{now:.1f}%)")
+    best = min((v for d, v in series if d >= fired_on), default=now)
+    if best <= deepest / 2:
+        return deepest, (f"new leg down: recovered to -{best:.1f}%, now "
+                         f"-{now:.1f}%")
+    return None, (f"already alerted at -{last:g}% on {fired_on}; best since "
+                  f"-{best:.1f}%, now -{now:.1f}%")
 
-    if drawdown < floor - REARM_MARGIN:
-        if active is not None:
-            conn.execute(
-                "UPDATE dip_alert_state SET armed = 1, updated_at = ?"
-                " WHERE ticker = ? AND armed = 0", (today, ticker))
-            conn.commit()
-            return None, (f"recovered to -{drawdown:.1f}%, episode over "
-                          f"(was -{active:g}%) -- re-armed")
-        return None, f"above every band (-{drawdown:.1f}%)"
 
-    matched = [d for d in depths if drawdown >= d]
-    if not matched:
-        return None, (f"-{drawdown:.1f}% is below -{floor:g}% but not yet "
-                      f"recovered; same episode" if active is not None
-                      else f"-{drawdown:.1f}%, no band crossed")
+def pending_setups(conn, ticker, rows, lookback=SETUP_LOOKBACK):
+    """Recent qualifying sessions that have not been announced."""
+    sent = {r[0] for r in conn.execute(
+        "SELECT day FROM setup_alert_state WHERE ticker = ?", (ticker,))}
+    return [r for r in rows[-lookback:]
+            if r["qualifies"] and r["day"] not in sent]
 
-    deepest = max(matched)
-    if active is None:
-        return deepest, f"crossed -{deepest:g}% (now -{drawdown:.1f}%)"
-    if deepest > active:
-        return deepest, (f"deepened from -{active:g}% to -{deepest:g}% "
-                         f"(now -{drawdown:.1f}%)")
-    return None, (f"same episode: -{active:g}% already fired on {row[1]}, "
-                  f"now -{drawdown:.1f}%")
+
+def record_setup(conn, ticker, day, issue_url):
+    conn.execute(
+        "INSERT OR REPLACE INTO setup_alert_state (ticker, day, issue_url,"
+        " updated_at) VALUES (?,?,?,?)",
+        (ticker, day, issue_url, datetime.now().isoformat(timespec="seconds")))
+    conn.commit()
 
 
 def record(conn, ticker, depth, drawdown, issue_url, today=None):
@@ -179,9 +196,49 @@ def body(conn, ticker, depth, drawdown, close, high, window):
     ])
 
 
+def track_record(ticker, path="wheel_findings.json"):
+    """What the backtest found for this signal, in a sentence."""
+    try:
+        with open(path) as fh:
+            run = json.load(fh)["runs"]["hold"]
+        f = run["tickers"][ticker]["filtered"]
+    except (OSError, ValueError, KeyError):
+        return f"This signal has not been backtested on {ticker}."
+    return (f"Backtest, {run['window']['first']} to {run['window']['last']}: "
+            f"{f['n']} trades selling puts on this signal summed to "
+            f"{f['sum']:+.0f}%, against {f['hold_sum']:+.0f}% for owning "
+            f"{ticker} over the same days. No sustained bear market in that "
+            f"window.")
+
+
+def setup_body(ticker, row, latest):
+    late = "" if row["day"] == latest["day"] else (
+        f"\n**This is late.** The signal was {row['day']}; the newest session "
+        f"is {latest['day']}, closing at {latest['close']:,.2f}.\n")
+    return "\n".join([
+        f"**{ticker} met the setup rule on {row['day']}.**",
+        late,
+        f"- closed `{row['close']:,.2f}`, {row['move']:+.2f}% on the day",
+        "- both EMA clouds (5/12 and 34/50) green",
+        "",
+        "Next, at your broker: open the chain about 30 days out, find a "
+        "strike paying roughly 5%, sell the cash-secured put, and set the "
+        "order to close at 50% profit. This repo cannot see live option "
+        "prices, so no strike is suggested here.",
+        "",
+        track_record(ticker),
+        "",
+        "A rule was met. That is not a recommendation.",
+    ])
+
+
 def open_issue(repo, token, title, text, labels=("dip-alert",)):
-    payload = json.dumps({"title": title, "body": text,
-                          "labels": list(labels)}).encode()
+    # Assigned to and mentioning the owner, because an issue opened by a bot
+    # may otherwise notify nobody.
+    owner = repo.split("/")[0]
+    payload = json.dumps({"title": title, "body": f"{text}\n\ncc @{owner}",
+                          "labels": list(labels),
+                          "assignees": [owner]}).encode()
     request = urllib.request.Request(
         f"{API}/repos/{repo}/issues", data=payload, method="POST",
         headers={"Authorization": f"Bearer {token}",
@@ -193,64 +250,116 @@ def open_issue(repo, token, title, text, labels=("dip-alert",)):
         return json.loads(response.read().decode()).get("html_url")
 
 
+def check_ticker(conn, ticker, bars, send):
+    """Both alerts for one ticker. `send` opens an issue, or returns None on
+    a dry run, in which case nothing is recorded. Returns how many went out."""
+    import wheel
+    sent = 0
+    days = [b[0] for b in bars]
+    closes = [float(b[4]) for b in bars]
+
+    # Refuse to alert on a series carrying a corporate action. An unadjusted
+    # split reads as an overnight collapse, and both alerts would fire on it
+    # with full confidence. Silence here is correct: there is bad data.
+    recent = dips.suspect_gaps(days[-(dips.HIGH_LOOKBACK + 1):],
+                               closes[-(dips.HIGH_LOOKBACK + 1):])
+    splits = [g for g in recent if g["split_like"]]
+    if splits:
+        g = splits[0]
+        print(f"{ticker}: SUSPECT SPLIT on {g['day']} ({g['prev']:.2f} -> "
+              f"{g['close']:.2f}, ratio {g['ratio']:.3f}) -- no alert, the "
+              f"drawdown here is a corporate action, not a price move")
+        return 0
+
+    rows = wheel.evaluate(bars)
+    print(f"{ticker}: buy signal {rows[-1]['day']}: {rows[-1]['why']}")
+    for row in pending_setups(conn, ticker, rows):
+        url = send(f"BUY SIGNAL: {ticker} is set up "
+                   f"({row['move']:+.1f}% red day) — {row['day']}",
+                   setup_body(ticker, row, rows[-1]), ("buy-signal",))
+        if url:
+            record_setup(conn, ticker, row["day"], url)
+            sent += 1
+
+    state = dips.current(days, closes)
+    depth, why = decide(conn, ticker,
+                        list(zip(days, dips.drawdowns(closes))))
+    print(f"{ticker}: dip {why}")
+    if depth is not None:
+        url = send(f"{ticker} −{depth:g}% dip ({state['drawdown']:.1f}% "
+                   f"below {dips.HIGH_LOOKBACK}d high) — {days[-1]}",
+                   body(conn, ticker, depth, state["drawdown"],
+                        state["close"], state["high"],
+                        f"{days[0]} to {days[-1]}"), ("dip-alert",))
+        if url:
+            record(conn, ticker, depth, state["drawdown"], url)
+            sent += 1
+    return sent
+
+
 def run(conn, tickers, price_db=None, repo=None, token=None, dry_run=False):
+    """Returns (issues opened, tickers that could not be checked)."""
     import market_data
     import wheel
     ensure(conn)
     prices = market_data.connect(price_db)
-    fired = 0
+
+    def send(title, text, labels):
+        if dry_run or not (repo and token):
+            print(f"  DRY RUN, would open: {title}")
+            return None
+        url = open_issue(repo, token, title, text, labels)
+        print(f"  opened {url}")
+        return url
+
+    opened, broken = 0, []
     for ticker in tickers:
         bars = wheel.load_bars(prices, ticker)
         if len(bars) < dips.HIGH_LOOKBACK + 1:
             print(f"{ticker}: too few bars -- no verdict, not 'no dip'")
+            broken.append(ticker)
             continue
-        days = [b[0] for b in bars]
-        closes = [float(b[4]) for b in bars]
-
-        # Refuse to alert on a series carrying a corporate action. An
-        # unadjusted split reads as an overnight collapse, and the alert
-        # would fire on it with full confidence and a tidy evidence table.
-        # Silence here is correct: there is no dip, there is bad data.
-        window = days[-(dips.HIGH_LOOKBACK + 1):]
-        recent = dips.suspect_gaps(
-            window, closes[-(dips.HIGH_LOOKBACK + 1):])
-        splits = [g for g in recent if g["split_like"]]
-        if splits:
-            g = splits[0]
-            print(f"{ticker}: SUSPECT SPLIT on {g['day']} "
-                  f"({g['prev']:.2f} -> {g['close']:.2f}, "
-                  f"ratio {g['ratio']:.3f}) -- no alert, the drawdown here "
-                  f"is a corporate action, not a price move")
-            continue
-        if recent:
-            g = recent[0]
-            print(f"{ticker}: note, {g['move']:+.1f}% on {g['day']} "
-                  f"is large but not split-like")
-
-        state = dips.current(days, closes)
-        depth, why = decide(conn, ticker, state and state["drawdown"])
-        print(f"{ticker}: -{state['drawdown']:.1f}% -> {why}")
-        if depth is None:
-            continue
-        title = (f"{ticker} −{depth:g}% dip "
-                 f"({state['drawdown']:.1f}% below {dips.HIGH_LOOKBACK}d high)"
-                 f" — {days[-1]}")
-        text = body(conn, ticker, depth, state["drawdown"], state["close"],
-                    state["high"], f"{days[0]} to {days[-1]}")
-        if dry_run or not (repo and token):
-            print(f"  DRY RUN, would open: {title}")
-            print("  " + text.replace("\n", "\n  ")[:400] + " ...")
-            continue
-        url = open_issue(repo, token, title, text)
-        record(conn, ticker, depth, state["drawdown"], url)
-        print(f"  opened {url}")
-        fired += 1
+        try:
+            opened += check_ticker(conn, ticker, bars, send)
+        except Exception as exc:
+            # One ticker's failure must not cost the others their alerts.
+            print(f"::error::{ticker}: {type(exc).__name__}: {exc}")
+            broken.append(ticker)
     conn.commit()
-    return fired
+    return opened, broken
+
+
+def replay(tickers, price_db=None, since=None):
+    """Every alert these rules would have sent over the stored history."""
+    import sqlite3
+    import market_data
+    import wheel
+    prices = market_data.connect(price_db)
+    for ticker in tickers:
+        bars = wheel.load_bars(prices, ticker)
+        days = [b[0] for b in bars]
+        dd = dips.drawdowns([float(b[4]) for b in bars])
+        setups = [r["day"] for r in wheel.evaluate(bars) if r["qualifies"]]
+        conn = sqlite3.connect(":memory:")
+        ensure(conn)
+        fired = []
+        for i, day in enumerate(days):
+            depth, why = decide(conn, ticker, list(zip(days, dd))[:i + 1])
+            if depth is not None:
+                # Alerts go out on the run after the close, hence the +1.
+                record(conn, ticker, depth, dd[i], "replay",
+                       today=date.fromisoformat(day) + timedelta(days=1))
+                fired.append((day, depth, why))
+        print(f"{ticker}: {len(days)} sessions, {len(setups)} buy signals, "
+              f"{len(fired)} dip alerts; last buy signals {setups[-3:]}")
+        for day, depth, why in fired:
+            if since and day >= since:
+                print(f"  {day}  -{depth:g}%  {why}")
 
 
 def selftest():
     import sqlite3
+    import wheel
     checks = 0
 
     def ok(label, cond):
@@ -258,81 +367,112 @@ def selftest():
         assert cond, "FAILED: " + label
         checks += 1
 
+    start = date(2026, 1, 1)
+
+    def walk(path, conn=None):
+        """Feed drawdowns a day at a time; returns [(index, band)] fired."""
+        if conn is None:
+            conn = sqlite3.connect(":memory:")
+        ensure(conn)
+        series, fired = [], []
+        for i, value in enumerate(path):
+            day = start + timedelta(days=i)
+            series.append((day.isoformat(), value))
+            picked, _ = decide(conn, "W", series)
+            if picked is not None:
+                record(conn, "W", picked, value, "u",
+                       today=day + timedelta(days=1))
+                fired.append((i, picked))
+        return fired
+
+    ok("a sustained dip fires once, not once a day",
+       walk([0, 9.0, 9.1, 9.4, 8.6, 10.2, 8.2]) == [(1, 8.0)])
+    ok("getting deeper fires again",
+       walk([0, 9.0, 13.0, 13.5]) == [(1, 8.0), (2, 12.0)])
+    ok("the climb out is silent at every band",
+       walk([0, 25, 21, 17, 13, 9.5, 8.1, 5.2, 4.0, 3.1, 1.0]) == [(1, 20.0)])
+    ok("a wobble around a band does not repeat it",
+       walk([0, 8.1, 7.8, 8.2, 7.5, 8.4, 7.0, 8.1]) == [(1, 8.0)])
+    ok("a fresh selloff after full recovery fires",
+       walk([0, 9.0, 0.5, 9.0]) == [(1, 8.0), (3, 8.0)])
+
+    # THE BUG THIS REPLACED. SOXL's own path, October to December 2026: it
+    # fired at -49%, fell to -71%, recovered to -5%, and was still muted.
+    soxl = [0, 49.1, 54.0, 70.8, 54.6, 71.2, 59.7, 27.0, 5.3, 4.9]
+    ok("a fall past -20% keeps alerting as it deepens",
+       walk(soxl) == [(1, 40.0), (2, 50.0), (3, 60.0)])
+    ok("and after recovering most of the way, a new drop alerts",
+       walk(soxl + [12.5])[-1] == (10, 12.0))
+    old = sqlite3.connect(":memory:")
+    ensure(old)
+    record(old, "W", 20.0, 49.1, "u", today=start)
+    ok("state saved by the old version is not stuck either",
+       walk([30, 4.9, 12.5], old)[-1] == (2, 12.0))
+
+    ok("no drawdown gives no alert",
+       decide(sqlite3.connect(":memory:"), "Y", [("d", None)])[0] is None)
+    ok("a shallow wobble gives no alert", walk([0, 1.0, 2.9]) == [])
+
+    # -- buy signals, end to end through check_ticker ---------------------
+    def bars_to(moves):
+        closes = [100.0 + i for i in range(90)]
+        for m in moves:
+            closes.append(closes[-1] * (1 + m / 100))
+        return [((start + timedelta(days=i)).isoformat(), c, c, c, c, 1)
+                for i, c in enumerate(closes)]
+
     conn = sqlite3.connect(":memory:")
     ensure(conn)
-
-    # THE WHOLE POINT. A sustained dip must fire once, not once a day.
-    depth, why = decide(conn, "X", 9.0)
-    ok("a fresh 9% dip fires the 8% band", depth == 8.0)
-    record(conn, "X", depth, 9.0, "http://example/1")
-    for day_drawdown in (9.1, 9.4, 8.6, 10.2, 8.2):
-        again, why = decide(conn, "X", day_drawdown)
-        ok(f"still inside the dip at {day_drawdown}% does not re-fire",
-           again is None)
-    ok("and says why", "already fired" in why)
-
-    # Getting WORSE is news and is allowed to fire again.
-    deeper, why = decide(conn, "X", 13.0)
-    ok("deepening to a lower band fires", deeper == 12.0)
-    ok("and says it deepened", "deepened" in why)
-    record(conn, "X", deeper, 13.0, "http://example/2")
-    ok("and then that one holds too", decide(conn, "X", 13.5)[0] is None)
-
-    # The entire climb back out must be silent, at every band.
-    for bounce in (7.6, 5.2, 4.0, 3.1):
-        quiet, why = decide(conn, "X", bounce)
-        ok(f"recovering through -{bounce}% stays silent", quiet is None)
-    ok("and calls it the same episode", "same episode" in why)
-
-    # Only a real recovery ends the episode.
-    done, why = decide(conn, "X", 0.5)
-    ok("full recovery re-arms", done is None and "episode over" in why)
-    again, _ = decide(conn, "X", 9.0)
-    ok("after which a fresh selloff fires again", again == 8.0)
-
-    ok("no drawdown gives no alert", decide(conn, "Y", None)[0] is None)
-    ok("a shallow wobble gives no alert", decide(conn, "Y", 1.0)[0] is None)
-
-    # Evidence must state thinness rather than quote four episodes plainly.
+    # The evidence table reads this; an empty one is a valid state.
     conn.executescript(
         "CREATE TABLE dip_profile (ticker TEXT, depth REAL, horizon INT,"
         " n_episodes INT, n_outcomes INT, pending INT, median REAL,"
         " worst REAL, best REAL, positive INT, last_seen TEXT,"
         " window_first TEXT, window_last TEXT, updated_at TEXT);")
+    sent = []
+
+    def send(title, text, labels):
+        sent.append((title, text, labels))
+        return "http://example/1"
+
+    def buys():
+        return [t for t, _x, l in sent if "buy-signal" in l]
+
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        check_ticker(conn, "T", bars_to([]), send)
+        ok("an uptrend with no red day sends nothing", sent == [])
+        check_ticker(conn, "T", bars_to([-6]), send)
+        ok("a 6% red day in an uptrend sends a buy signal", len(buys()) == 1)
+        check_ticker(conn, "T", bars_to([-6]), send)
+        ok("the second run of the day does not repeat it", len(buys()) == 1)
+        check_ticker(conn, "T", bars_to([-6, 1, 1, 1, 1]), send)
+        ok("nor does any later day", len(buys()) == 1)
+
+        fresh = sqlite3.connect(":memory:")
+        ensure(fresh)
+        fresh.executescript("CREATE TABLE dip_profile AS SELECT 1 AS x"
+                            " WHERE 0;")
+        missed = pending_setups(fresh, "T", wheel.evaluate(bars_to([-6, 1])))
+        ok("a signal missed by a failed run is still sent", len(missed) == 1)
+        ok("and says it is late", "This is late" in setup_body(
+            "T", missed[0], wheel.evaluate(bars_to([-6, 1]))[-1]))
+        ok("but not once it is stale", pending_setups(
+            fresh, "T", wheel.evaluate(bars_to([-6, 1, 1, 1]))) == [])
+        check_ticker(conn, "D", bars_to([-6]), lambda *a: None)
+        ok("a dry run records nothing", conn.execute(
+            "SELECT COUNT(*) FROM setup_alert_state WHERE ticker='D'"
+            ).fetchone()[0] == 0)
+        n = len(sent)
+        check_ticker(conn, "S", bars_to([-50]), send)
+        ok("a split-like gap sends neither alert", len(sent) == n)
+
+    # Evidence must state thinness rather than quote four episodes plainly.
     conn.execute("INSERT INTO dip_profile VALUES"
                  " ('X',8.0,21,4,4,0,39.3,-32.6,50.0,3,'x','a','b','c')")
-    text = evidence(conn, "X", 8.0)
-    ok("a four-episode row is marked thin", "Fewer than" in text)
-
-    # A whole selloff, day by day. The bound that matters: at most one
-    # alert per band per episode, and silence for the entire recovery.
-    walk = sqlite3.connect(":memory:")
-    ensure(walk)
-    path = [0.5, 2.0, 4.1, 6.3, 9.0, 9.8, 8.7, 11.2, 13.4, 12.9, 11.0,
-            8.4, 6.1, 4.2, 2.5, 1.1, 0.3, 2.2, 5.6]
-    fired, recovering = [], []
-    peaked = over = False
-    for value in path:
-        picked, _ = decide(walk, "W", value)
-        if picked is not None:
-            record(walk, "W", picked, value, "u")
-            fired.append(picked)
-        if value >= 13.0:
-            peaked = True
-        elif peaked and not over:
-            # The climb out, up to the point the episode actually ends.
-            # Past that it is a NEW selloff and is allowed to speak.
-            if value < min(dips.DEPTHS) - REARM_MARGIN:
-                over = True
-            else:
-                recovering.append(picked)
-    ok("one alert per band as it deepens, no more",
-       fired == [3.0, 5.0, 8.0, 12.0, 5.0])
-    ok("never more alerts than there are bands, plus the next episode",
-       len(fired) <= len(dips.DEPTHS) + 1)
-    ok("the entire recovery is silent",
-       recovering and all(p is None for p in recovering))
-    ok("most sessions say nothing at all", len(fired) < len(path) / 3)
+    ok("a four-episode row is marked thin",
+       "Fewer than" in evidence(conn, "X", 8.0))
 
     print(f"dip_alert selftest: {checks} checks passed")
     return 0
@@ -345,18 +485,34 @@ def main():
     ap.add_argument("--db", default="discovery.db")
     ap.add_argument("--tickers", default="TQQQ,SOXL,SPXL")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--replay", metavar="YYYY-MM-DD",
+                    help="print what would have been sent since a date")
+    ap.add_argument("--test", action="store_true",
+                    help="open one test issue, to prove alerts reach you")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
-    conn = sqlite3.connect(args.db)
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
-    n = run(conn, tickers,
-            repo=os.environ.get("GITHUB_REPOSITORY"),
-            token=os.environ.get("GITHUB_TOKEN"),
-            dry_run=args.dry_run)
+    if args.replay:
+        replay(tickers, since=args.replay)
+        return 0
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    token = os.environ.get("GITHUB_TOKEN")
+    if args.test:
+        print("opened", open_issue(
+            repo, token, "Test alert: this is how a buy signal will reach you",
+            "Not a signal. If this arrived by email or on your phone, buy "
+            "signals and dip alerts will too. Close it whenever you like.",
+            ("test",)))
+        return 0
+    conn = sqlite3.connect(args.db)
+    n, broken = run(conn, tickers, repo=repo, token=token,
+                    dry_run=args.dry_run)
     print(f"\n{n} alert(s) opened")
-    return 0
+    if broken:
+        print(f"::error::could not check {', '.join(broken)}")
+    return 1 if broken else 0
 
 
 if __name__ == "__main__":

@@ -21,11 +21,15 @@ on:
         description: 'Weekdays to scan'
         default: '3'
       limit:
-        description: 'Max documents per day for this manual run (scheduled runs use 500)'
-        default: '40'
+        description: 'Max documents per day'
+        default: '500'
       transition_cap:
         description: 'State transitions the dashboard reads before truncating (blank = built-in default)'
         default: ''
+      test_alert:
+        description: 'Open one test issue, to prove alerts reach you'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,16 +38,22 @@ permissions:
   issues: write
 
 concurrency:
-  group: discovery
+  group: discovery-${{ github.ref_name }}
   cancel-in-progress: false
+
+# Only main publishes and alerts. A run on any other branch is a rehearsal: it
+# does everything except commit, and prints alerts instead of sending them. A
+# branch run once opened a real issue from its own stale copy of the database.
+env:
+  LIVE: ${{ github.ref_name == 'main' }}
 
 jobs:
   collect:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -58,7 +68,11 @@ jobs:
           echo "--- script syntax ---"
           python3 -m py_compile edgar_discovery.py && echo "edgar_discovery.py compiles"
 
+      # Allowed to fail: the SEC refusing us stopped the ETF prices and alerts
+      # below for a week in December. "Report problems" says so out loud.
       - name: Collect filings
+        id: filings
+        continue-on-error: true
         env:
           EDGAR_USER_AGENT: "edgar-discovery 52y9fp5njf@privaterelay.appleid.com"
           BACKFILL: ${{ inputs.backfill }}
@@ -108,6 +122,7 @@ jobs:
       # wearing this run's timestamp -- and on a first run it showed every
       # pre-registered trigger as STALE no matter what the evidence said.
       - name: Thesis triggers
+        id: thesis
         continue-on-error: true
         env:
           POLYGON_API_KEY: ${{ secrets.POLYGON_API_KEY }}
@@ -122,6 +137,7 @@ jobs:
       # is deliberate: no key, or a refused price fetch, leaves the previous
       # wheel.html in place rather than publishing an empty one.
       - name: Setups page
+        id: setups
         continue-on-error: true
         env:
           POLYGON_API_KEY: ${{ secrets.POLYGON_API_KEY }}
@@ -142,7 +158,9 @@ jobs:
             --out docs/index.html \
             --tickers "${WHEEL_TICKERS:-TQQQ,SOXL,SPXL}"
 
-      - name: Dip alerts
+      # Buy signals and dip alerts, as GitHub issues.
+      - name: ETF alerts
+        id: alerts
         continue-on-error: true
         env:
           POLYGON_API_KEY: ${{ secrets.POLYGON_API_KEY }}
@@ -151,26 +169,38 @@ jobs:
           WHEEL_TICKERS: ${{ vars.WHEEL_TICKERS }}
         run: |
           if [ -z "${POLYGON_API_KEY}" ]; then
-            echo "::warning::no key; dip alerts skipped"
+            echo "::warning::no key; ETF alerts skipped"
             exit 0
           fi
-          python3 dip_alert.py \
+          DRY=""
+          if [ "$LIVE" != "true" ]; then DRY="--dry-run"; fi
+          python3 dip_alert.py $DRY \
             --db discovery.db \
             --tickers "${WHEEL_TICKERS:-TQQQ,SOXL,SPXL}"
-
-      - name: Commit state and dashboard
-        run: |
-          git config user.name  "discovery-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add discovery.db docs/index.html
-          # -- so a missing wheel.html (first run, or a skipped step) does not
-          # fail the commit that carries the dashboard.
-          # The alert state lives in discovery.db and must be committed, or
-          # every run starts re-armed and alerts the same dip again.
-          git add docs/wheel.html 2>/dev/null || true
-          if git diff --staged --quiet; then
-            echo "nothing new"
-            exit 0
+          if [ "$LIVE" != "true" ]; then
+            echo "--- what these rules would have sent since October"
+            python3 dip_alert.py --replay 2026-10-01
           fi
-          git commit -m "discovery: $(date -u +%Y-%m-%d)"
-          git push
+
+      # The alert state lives in discovery.db and must be committed, or every
+      # run would send the same alerts again.
+      - name: Commit state and dashboard
+        if: env.LIVE == 'true'
+        run: .github/scripts/publish.sh discovery-bot discovery.db docs/index.html docs/wheel.html
+
+      - name: Report problems
+        if: env.LIVE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          .github/scripts/report_problems.sh \
+            "SEC filings=${{ steps.filings.outcome }}" \
+            "Thesis triggers=${{ steps.thesis.outcome }}" \
+            "ETF page=${{ steps.setups.outcome }}" \
+            "ETF alerts=${{ steps.alerts.outcome }}"
+
+      - name: Test alert
+        if: inputs.test_alert && env.LIVE == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 dip_alert.py --test
