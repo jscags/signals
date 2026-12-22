@@ -257,6 +257,59 @@ def report(tickers, clouds=CLOUDS, drop_pct=DROP_PCT):
     return 0
 
 
+STUDY_DROPS = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0)
+STUDY_HORIZONS = (5, 21, 63)
+
+
+def forward_from_open(bars, i, horizon):
+    """Buy the open after day i, sell `horizon` sessions after day i."""
+    if i + horizon >= len(bars) or not bars[i + 1][1]:
+        return None
+    entry = float(bars[i + 1][1])
+    return (float(bars[i + horizon][4]) - entry) / entry * 100.0
+
+
+def study(tickers, clouds=CLOUDS, drops=STUDY_DROPS):
+    """How each red-day threshold would have done, per ticker.
+
+    The first line of each block is every day the clouds were green, red day
+    or not. That is the bar: a threshold that does no better than it is only
+    choosing WHEN to buy an uptrend, not finding better days to do it.
+
+    `spells` counts signals at least 10 sessions apart. Two signals in one
+    week share nearly all of their outcome, so spells is the honest sample.
+    """
+    import market_data
+    conn = market_data.connect()
+    for ticker in tickers:
+        bars = load_bars(conn, ticker)
+        if not bars:
+            print(f"\n{ticker}: NO PRICE DATA")
+            continue
+        rows = evaluate(bars, clouds, 0.0)
+        print(f"\n{ticker}  {bars[0][0]} .. {bars[-1][0]}")
+        print(f"  {'':>10} {'days':>5} {'spells':>6}" + "".join(
+            f" | {h:>2}d median  worst   up" for h in STUDY_HORIZONS))
+        for drop in (None,) + tuple(drops):
+            idx = [i for i, r in enumerate(rows) if r["clouds_green"]
+                   and (drop is None or (r["move"] is not None
+                                         and r["move"] <= -drop))]
+            spells, last = 0, None
+            for i in idx:
+                if last is None or i - last >= 10:
+                    spells, last = spells + 1, i
+            line = (f"  {'any green' if drop is None else f'-{drop:g}%':>10}"
+                    f" {len(idx):>5} {spells:>6}")
+            for h in STUDY_HORIZONS:
+                got = sorted(v for v in (forward_from_open(bars, i, h)
+                                         for i in idx) if v is not None)
+                line += (f" | {got[len(got) // 2]:+9.1f}% {got[0]:+5.0f}% "
+                         f"{sum(v > 0 for v in got):>2}/{len(got):<3}"
+                         if got else f" | {'-':>22}")
+            print(line)
+    return 0
+
+
 def selftest():
     """Arithmetic and edge cases, offline. No network, no database."""
     checks = 0
@@ -379,7 +432,8 @@ def main():
     clouds = tuple(tuple(int(n) for n in pair.split("/"))
                    for pair in args.clouds.split(","))
     tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
-    return report(tickers, clouds, args.drop)
+    code = report(tickers, clouds, args.drop)
+    return code or study(tickers, clouds)
 
 
 if __name__ == "__main__":
