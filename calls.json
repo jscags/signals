@@ -14,6 +14,8 @@
     "",
     "Paraphrase. Never paste the source text: this repository is public.",
     "",
+    "A call with no stated window gets two weeks, the newsletter's own short term.",
+    "",
     "FIELDS",
     "  id         unique, e.g. 2026-11-24-qqq-hold-630",
     "  made       date the call was published (the window opens that session)",
@@ -24,6 +26,8 @@
     "             under  : every session in the window stays below level",
     "             up     : close on `by` above the prior session's close",
     "             down   : close on `by` below the prior session's close",
+    "             rise   : close on `by` above the last close before `made`",
+    "             fall   : close on `by` below the last close before `made`",
     "             manual : not price-testable; graded by hand in `grade`",
     "  level      the number, for hold/reach/under",
     "  basis      'close' or 'intraday' -- which grade is the headline. Both",
@@ -32,7 +36,8 @@
     "  conf       the author's stated probability, 0-1, or null if none given",
     "  say        a short neutral paraphrase of the call",
     "  supersedes id of an earlier call this one restates at a new number",
-    "  grade      manual calls only: hit | miss | partial | pending",
+    "  grade      manual calls only: hit | miss | partial | pending | void",
+    "             void: an if-then call whose condition never happened",
     "  note       evidence for a manual grade, or context"
   ],
   "calls": [
@@ -795,8 +800,8 @@
       "category": "conditional",
       "conf": null,
       "say": "If ANT holds its bottom, AVGO's bottom is in",
-      "grade": "pending",
-      "note": "Grade both halves: did ANT hold 77.74, and did AVGO make a lower close?"
+      "grade": "hit",
+      "note": "ANT held (91.88 to 115.68) and AVGO never closed below its pre-call 300.86 in the window"
     },
     {
       "id": "2026-11-27-catalysts-done",
@@ -807,8 +812,8 @@
       "category": "regime",
       "conf": null,
       "say": "Done with catalysts until Fed nerves around Dec 7; the worst is over",
-      "grade": "pending",
-      "note": "Fourth 'catalysts over / worst is behind us' call in the ledger (see 11/11, 11/13, 11/19)"
+      "grade": "partial",
+      "note": "QQQ held above its pre-call close through 12/7, but NVDA fell 12% and QQQ made a lower low on 12/15"
     },
     {
       "id": "2026-11-27-hood-hold-69",
@@ -867,7 +872,8 @@
       "category": "regime",
       "conf": null,
       "say": "The bears are already out of this market",
-      "grade": "pending"
+      "grade": "partial",
+      "note": "QQQ fell to 626.53 on 12/15, its lowest close of the month, then finished the week at 677.90"
     },
     {
       "id": "2026-12-14-green-week",
@@ -878,7 +884,8 @@
       "category": "conditional",
       "conf": 0.9,
       "say": "If the open stays green for the first 20 minutes and Oracle does not tank, the week closes green",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "QQQ 640.57 to 677.90, +5.8% on the week"
     },
     {
       "id": "2026-12-14-lutnick-shift",
@@ -889,14 +896,15 @@
       "category": "regime",
       "conf": null,
       "say": "Attention shifts this week from Nvidia's CEO to the Commerce Secretary, a bullish catalyst for tech",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "On the 12/17 hearing day NVDA rose 11.8% and QQQ 4.5%"
     },
     {
       "id": "2026-12-14-meta-favourite",
       "made": "2026-12-14",
       "by": "2026-12-18",
       "ticker": "META",
-      "test": "up",
+      "test": "rise",
       "basis": "close",
       "category": "ticker",
       "conf": null,
@@ -934,14 +942,15 @@
       "category": "risk",
       "conf": null,
       "say": "Risk: oil bouncing on tanker-mine claims can reverse the prior week's peace trade",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "Brent fund BNO rose 6.6% on the week"
     },
     {
       "id": "2026-12-14-spcx-favourite",
       "made": "2026-12-14",
       "by": "2026-12-18",
       "ticker": "SPCX",
-      "test": "up",
+      "test": "rise",
       "basis": "close",
       "category": "ticker",
       "conf": null,
@@ -968,7 +977,8 @@
       "category": "ticker",
       "conf": null,
       "say": "PLAY often sells off after a sharp rally, so treat the premarket pop with caution",
-      "grade": "pending"
+      "grade": "miss",
+      "note": "PLAY closed +18.6% on the day and kept rising, 5.10 to 7.89 by 12/18"
     },
     {
       "id": "2026-12-15-qqq-630-if-orcl-fails",
@@ -979,7 +989,8 @@
       "category": "conditional",
       "conf": null,
       "say": "If Oracle fails, QQQ likely goes back to testing 630",
-      "grade": "pending"
+      "grade": "void",
+      "note": "Oracle did not fail; it rose 9.9%. QQQ closed under 630 anyway"
     },
     {
       "id": "2026-12-15-rate-sensitives-484",
@@ -990,7 +1001,8 @@
       "category": "conditional",
       "conf": null,
       "say": "A 10-year under 4.84 lifts rate-sensitive names today",
-      "grade": "pending"
+      "grade": "void",
+      "note": "The 10-year reached about 4.84 but was not reported below it; RKT fell 2.2%"
     },
     {
       "id": "2026-12-15-risk-failed-open",
@@ -1001,7 +1013,8 @@
       "category": "risk",
       "conf": null,
       "say": "Risk: a failed open after Oracle's beat would say the bears are not gone",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "QQQ opened 637.32 and closed 626.53, the lowest close of the month"
     },
     {
       "id": "2026-12-15-rkt-16-then-18",
@@ -1019,7 +1032,7 @@
       "made": "2026-12-16",
       "by": "2026-12-18",
       "ticker": "ANT",
-      "test": "up",
+      "test": "rise",
       "basis": "close",
       "category": "ticker",
       "conf": null,
@@ -1056,7 +1069,8 @@
       "category": "ticker",
       "conf": null,
       "say": "Oracle is likelier to keep running than PLAY",
-      "grade": "pending"
+      "grade": "miss",
+      "note": "12/15 to 12/18: PLAY +30%, ORCL +11%"
     },
     {
       "id": "2026-12-16-retail-beneficiaries",
@@ -1067,7 +1081,8 @@
       "category": "ticker",
       "conf": null,
       "say": "A strong retail-sales control group should benefit APP, META and AMZN",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "12/15 to 12/18: APP +13.7%, META +8.3%, AMZN +5.4%"
     },
     {
       "id": "2026-12-16-risk-green-open-fades",
@@ -1078,7 +1093,8 @@
       "category": "risk",
       "conf": null,
       "say": "Risk: a green open that fades into the close would say sellers are not done",
-      "grade": "pending"
+      "grade": "miss",
+      "note": "QQQ closed above its open on 12/16, 12/17 and 12/18"
     },
     {
       "id": "2026-12-17-cbrs-more-ahead",
@@ -1144,7 +1160,8 @@
       "category": "ticker",
       "conf": null,
       "say": "Oracle's bottom is holding",
-      "grade": "pending"
+      "grade": "hit",
+      "note": "ORCL 112.42 to 120.46 by 12/18"
     },
     {
       "id": "2026-12-17-tlh-done",
@@ -1166,6 +1183,227 @@
       "category": "regime",
       "conf": null,
       "say": "The setup toward the YOLO test starts now and should resolve quickly",
+      "grade": "pending"
+    },
+    {
+      "id": "2026-12-18-no-bad-news",
+      "made": "2026-12-18",
+      "by": "2027-01-04",
+      "ticker": "-",
+      "test": "manual",
+      "category": "regime",
+      "conf": null,
+      "say": "Hard to see more news that could really hurt stocks now",
+      "grade": "miss",
+      "note": "The chip export bill cleared the House on 12/21; next day QQQ fell 1.3%, NVDA 4.6%, AMD 5.8%"
+    },
+    {
+      "id": "2026-12-18-qqq-hold-650",
+      "made": "2026-12-18",
+      "by": "2027-01-04",
+      "ticker": "QQQ",
+      "test": "hold",
+      "level": 650,
+      "basis": "close",
+      "category": "level",
+      "conf": null,
+      "say": "The chance to buy QQQ under 650 is gone"
+    },
+    {
+      "id": "2026-12-18-qqq-up",
+      "made": "2026-12-18",
+      "by": "2026-12-18",
+      "ticker": "QQQ",
+      "test": "up",
+      "basis": "close",
+      "category": "regime",
+      "conf": 0.8,
+      "say": "More upside for QQQ, with little selling pressure left"
+    },
+    {
+      "id": "2026-12-18-risk-witching-fade",
+      "made": "2026-12-18",
+      "by": "2026-12-18",
+      "ticker": "-",
+      "test": "manual",
+      "category": "risk",
+      "conf": null,
+      "say": "Risk: options-expiry volume exaggerates a fade after a 4% day",
+      "grade": "miss",
+      "note": "QQQ rose 1.6% and closed at its high"
+    },
+    {
+      "id": "2026-12-21-ant-top",
+      "made": "2026-12-21",
+      "by": "2027-01-04",
+      "ticker": "ANT",
+      "test": "under",
+      "level": 155.07,
+      "basis": "close",
+      "category": "ticker",
+      "conf": null,
+      "say": "ANT may be close to its momentum top",
+      "note": "Level is the record close the day before the call"
+    },
+    {
+      "id": "2026-12-21-orcl-hold-98",
+      "made": "2026-12-21",
+      "by": "2027-01-04",
+      "ticker": "ORCL",
+      "test": "hold",
+      "level": 98,
+      "basis": "close",
+      "category": "conditional",
+      "conf": null,
+      "say": "If QQQ holds 675, Oracle's bottom is in at 98"
+    },
+    {
+      "id": "2026-12-21-qqq-hold-675",
+      "made": "2026-12-21",
+      "by": "2026-12-21",
+      "ticker": "QQQ",
+      "test": "hold",
+      "level": 675,
+      "basis": "intraday",
+      "category": "level",
+      "conf": null,
+      "say": "QQQ holds 675, bar a dip of a few minutes, to turn on the buy signal",
+      "note": "Intraday basis because the test allowed only a five-minute break"
+    },
+    {
+      "id": "2026-12-21-risk-ant-sell-news",
+      "made": "2026-12-21",
+      "by": "2026-12-21",
+      "ticker": "ANT",
+      "test": "down",
+      "basis": "close",
+      "category": "risk",
+      "conf": null,
+      "say": "Risk: ANT sells off on joining the Nasdaq 100"
+    },
+    {
+      "id": "2026-12-21-risk-chip-vote",
+      "made": "2026-12-21",
+      "by": "2026-12-22",
+      "ticker": "-",
+      "test": "manual",
+      "category": "risk",
+      "conf": null,
+      "say": "Risk: a House vote on the chip export bill swings NVDA and AMD",
+      "grade": "hit",
+      "note": "Passed 12/21; on 12/22 NVDA fell 4.6% and AMD 5.8%"
+    },
+    {
+      "id": "2026-12-22-chip-drama-passes",
+      "made": "2026-12-22",
+      "by": "2027-01-05",
+      "ticker": "QQQ",
+      "test": "rise",
+      "basis": "close",
+      "category": "regime",
+      "conf": null,
+      "say": "The chip-bill selloff will not last; buying China trade scares has paid off"
+    },
+    {
+      "id": "2026-12-22-defensives-trap",
+      "made": "2026-12-22",
+      "by": "2027-01-05",
+      "ticker": "-",
+      "test": "manual",
+      "category": "ticker",
+      "conf": null,
+      "say": "Hiding in WMT, AAPL, ETSY and TGT is a trap if China answers with tariffs",
+      "grade": "pending"
+    },
+    {
+      "id": "2026-12-23-chips-return",
+      "made": "2026-12-23",
+      "by": "2026-12-23",
+      "ticker": "-",
+      "test": "manual",
+      "category": "conditional",
+      "conf": null,
+      "say": "If QQQ regains 670 early, chips come back today",
+      "grade": "hit",
+      "note": "QQQ closed 677.26; NVDA rose 4.4% and AMD 2.5%. The early timing cannot be checked with daily prices"
+    },
+    {
+      "id": "2026-12-23-qqq-close-green",
+      "made": "2026-12-23",
+      "by": "2026-12-23",
+      "ticker": "QQQ",
+      "test": "up",
+      "basis": "close",
+      "category": "conditional",
+      "conf": 0.85,
+      "say": "If QQQ goes green in the first 20 minutes, it closes green",
+      "note": "Closing green settles this whether or not the 20-minute condition was met"
+    },
+    {
+      "id": "2026-12-28-avgo-buy-dip",
+      "made": "2026-12-28",
+      "by": "2027-01-11",
+      "ticker": "AVGO",
+      "test": "rise",
+      "basis": "close",
+      "category": "ticker",
+      "conf": null,
+      "say": "Buy the tech dip; Broadcom's run is just getting started"
+    },
+    {
+      "id": "2026-12-28-chips-absorb-law",
+      "made": "2026-12-28",
+      "by": "2027-01-11",
+      "ticker": "SMH",
+      "test": "rise",
+      "basis": "close",
+      "category": "ticker",
+      "conf": null,
+      "say": "Chipmakers will absorb the export law and find loopholes"
+    },
+    {
+      "id": "2026-12-28-cuba-not-oil",
+      "made": "2026-12-28",
+      "by": "2027-01-11",
+      "ticker": "-",
+      "test": "manual",
+      "category": "macro",
+      "conf": null,
+      "say": "The Cuba strikes will not move oil much",
+      "grade": "pending"
+    },
+    {
+      "id": "2026-12-28-qqq-hold-675",
+      "made": "2026-12-28",
+      "by": "2026-12-28",
+      "ticker": "QQQ",
+      "test": "hold",
+      "level": 675,
+      "basis": "close",
+      "category": "level",
+      "conf": null,
+      "say": "QQQ needs to hold 675 today, then can grind higher"
+    },
+    {
+      "id": "2026-12-28-shrugs-off-news",
+      "made": "2026-12-28",
+      "by": "2027-01-11",
+      "ticker": "QQQ",
+      "test": "rise",
+      "basis": "close",
+      "category": "regime",
+      "conf": null,
+      "say": "Positive on the market despite the Cuba strikes and the chip law"
+    },
+    {
+      "id": "2026-12-28-ten-year-near-5",
+      "made": "2026-12-28",
+      "by": "2027-01-11",
+      "ticker": "-",
+      "test": "manual",
+      "category": "macro",
+      "conf": null,
+      "say": "The news keeps the 10-year yield around 5% for longer",
       "grade": "pending"
     }
   ]

@@ -40,14 +40,19 @@ import sys
 from collections import defaultdict
 from datetime import date, datetime
 
-TESTS = ("hold", "reach", "under", "up", "down", "manual")
-PRICED = ("hold", "reach", "under", "up", "down")
+# up/down judge ONE session, `by` against the day before it. rise/fall judge the
+# whole window, `by` against the last close before `made`. Three "keeps running
+# this week" calls were once entered as `up` and graded on that Friday alone.
+TESTS = ("hold", "reach", "under", "up", "down", "rise", "fall", "manual")
+PRICED = ("hold", "reach", "under", "up", "down", "rise", "fall")
 LEVELLED = ("hold", "reach", "under")
 CATEGORIES = ("level", "target", "regime", "risk", "ticker", "conditional", "macro")
-MANUAL_GRADES = ("hit", "miss", "partial", "pending")
+# void: an if-then call whose "if" never happened. Neither right nor wrong.
+MANUAL_GRADES = ("hit", "miss", "partial", "pending", "void")
 BASES = ("close", "intraday")
 
-HIT, MISS, PARTIAL, PENDING, UNPRICED = "HIT", "MISS", "PARTIAL", "PENDING", "UNPRICED"
+HIT, MISS, PARTIAL, PENDING, UNPRICED, VOID = (
+    "HIT", "MISS", "PARTIAL", "PENDING", "UNPRICED", "VOID")
 
 CATEGORY_LABEL = {
     "level": "Support / floor levels",
@@ -186,7 +191,7 @@ def grade(call, conn):
     test = call["test"]
     if test == "manual":
         g = {"hit": HIT, "miss": MISS, "partial": PARTIAL,
-             "pending": PENDING}[call["grade"]]
+             "pending": PENDING, "void": VOID}[call["grade"]]
         return {"close": (g, ""), "intraday": (g, "")}
 
     ticker = call["ticker"]
@@ -195,19 +200,19 @@ def grade(call, conn):
         return {"close": (UNPRICED, "no prices"), "intraday": (UNPRICED, "no prices")}
     complete = through >= call["by"]
 
-    if test in ("up", "down"):
+    if test in ("up", "down", "rise", "fall"):
         bar = bars_for(conn, ticker, call["by"], call["by"])
         if not bar:
             st = (UNPRICED, f"no bar for {call['by']}") if complete else (PENDING, "")
             return {"close": st, "intraday": st}
-        prev_day, prev = close_on_or_before(conn, ticker,
-                                            _day_before(call["by"]))
+        since = call["by"] if test in ("up", "down") else call["made"]
+        prev_day, prev = close_on_or_before(conn, ticker, _day_before(since))
         if prev is None:
             st = (UNPRICED, "no prior close")
             return {"close": st, "intraday": st}
         c = bar[0]["close"]
         chg = (c / prev - 1) * 100
-        ok = c > prev if test == "up" else c < prev
+        ok = c > prev if test in ("up", "rise") else c < prev
         st = (HIT if ok else MISS, f"{chg:+.2f}%")
         return {"close": st, "intraday": st}
 
@@ -348,7 +353,7 @@ table.c td.n { text-align:right; font-variant-numeric:tabular-nums;
 .st.HIT { background:var(--cool); color:var(--card); font-weight:600; }
 .st.MISS { background:var(--warm); color:var(--card); font-weight:600; }
 .st.PARTIAL { color:var(--ink); border:1px solid var(--muted); }
-.st.PENDING { color:var(--muted); border:1px solid var(--rule); }
+.st.PENDING, .st.VOID { color:var(--muted); border:1px solid var(--rule); }
 /* UNPRICED must not look like PENDING: one is waiting, the other is an
    outage, and rendering them alike turns a data hole into patience. */
 .st.UNPRICED { color:var(--warm); border:1px dashed var(--warm); font-weight:600; }
@@ -592,6 +597,15 @@ def selftest():
     assert both(call(test="up", by="2026-11-03")) == (HIT, HIT)
     assert both(call(test="down", by="2026-11-04")) == (HIT, HIT)
     assert both(call(test="down", by="2026-11-03")) == (MISS, MISS)
+    # rise/fall look at the whole window: here the last day falls while the
+    # window as a whole is judged against the close before it opened.
+    span = dict(made="2026-11-03", by="2026-11-04")
+    first, last = bars[0][4], bars[2][4]
+    assert both(call(test="fall", **span))[0] == (HIT if last < first else MISS)
+    assert both(call(test="rise", **span))[0] == (HIT if last > first else MISS)
+    assert both(call(test="rise", made="2026-11-03", by="2026-11-03")) == \
+        both(call(test="up", by="2026-11-03")), "one session: same as up"
+    assert both(call(test="rise", by="2026-12-31")) == (PENDING, PENDING)
     # window past the data: open unless already settled
     assert both(call(test="hold", level=90, by="2026-12-31")) == (PENDING, PENDING)
     assert both(call(test="hold", level=98, by="2026-12-31")) == (MISS, MISS)
@@ -605,6 +619,8 @@ def selftest():
                      by="2026-10-02")) == (UNPRICED, UNPRICED)
     # manual
     assert both(call(test="manual", grade="partial")) == (PARTIAL, PARTIAL)
+    assert _score(both(call(test="manual", grade="void"))[0]) is None, \
+        "a void call must not move a hit rate"
 
     # validator catches the shapes that would silently drop a call
     bad = {"calls": [
