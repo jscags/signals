@@ -1,16 +1,16 @@
 {
- "built": "2026-12-28T16:50",
+ "built": "2026-12-28T17:07",
  "through": "2026-12-24",
- "n": 116,
- "open": 25,
+ "n": 119,
+ "open": 27,
  "unpriced": 0,
  "categories": [
   {
    "category": "level",
    "label": "Support / floor levels",
-   "rate": 0.5,
-   "graded": 14,
-   "hits": 7,
+   "rate": 0.5333333333333333,
+   "graded": 15,
+   "hits": 8,
    "misses": 7
   },
   {
@@ -63,10 +63,10 @@
   }
  ],
  "calibration": {
-  "n": 21,
-  "expected": 13.9,
-  "actual": 16.0,
-  "brier": 0.1797619047619048
+  "n": 22,
+  "expected": 14.4,
+  "actual": 17.0,
+  "brier": 0.18295454545454548
  },
  "next_open": [
   {
