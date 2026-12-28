@@ -1,17 +1,17 @@
 {
- "built": "2026-12-26T03:14",
+ "built": "2026-12-28T16:50",
  "through": "2026-12-24",
- "n": 97,
- "open": 29,
+ "n": 116,
+ "open": 25,
  "unpriced": 0,
  "categories": [
   {
    "category": "level",
    "label": "Support / floor levels",
-   "rate": 0.5384615384615384,
-   "graded": 13,
+   "rate": 0.5,
+   "graded": 14,
    "hits": 7,
-   "misses": 6
+   "misses": 7
   },
   {
    "category": "target",
@@ -24,33 +24,33 @@
   {
    "category": "regime",
    "label": "Market regime calls",
-   "rate": 0.5,
-   "graded": 6,
-   "hits": 3,
-   "misses": 3
+   "rate": 0.5454545454545454,
+   "graded": 11,
+   "hits": 5,
+   "misses": 4
   },
   {
    "category": "risk",
    "label": "Flagged risks",
-   "rate": 0.625,
-   "graded": 8,
-   "hits": 5,
-   "misses": 3
+   "rate": 0.6428571428571429,
+   "graded": 14,
+   "hits": 9,
+   "misses": 5
   },
   {
    "category": "ticker",
    "label": "Single-name calls",
-   "rate": 0.825,
-   "graded": 20,
-   "hits": 16,
-   "misses": 3
+   "rate": 0.74,
+   "graded": 25,
+   "hits": 18,
+   "misses": 6
   },
   {
    "category": "conditional",
    "label": "If-then reasoning",
-   "rate": 0.25,
-   "graded": 4,
-   "hits": 1,
+   "rate": 0.625,
+   "graded": 8,
+   "hits": 5,
    "misses": 3
   },
   {
@@ -63,26 +63,26 @@
   }
  ],
  "calibration": {
-  "n": 18,
-  "expected": 11.35,
-  "actual": 13.0,
-  "brier": 0.20569444444444446
+  "n": 21,
+  "expected": 13.9,
+  "actual": 16.0,
+  "brier": 0.1797619047619048
  },
  "next_open": [
-  {
-   "by": "2026-12-07",
-   "ticker": "-",
-   "say": "If ANT holds its bottom, AVGO's bottom is in"
-  },
-  {
-   "by": "2026-12-07",
-   "ticker": "-",
-   "say": "Done with catalysts until Fed nerves around Dec 7; the worst is over"
-  },
   {
    "by": "2026-12-14",
    "ticker": "ORCL",
    "say": "Oracle's report should show balance-sheet improvement"
+  },
+  {
+   "by": "2026-12-28",
+   "ticker": "QQQ",
+   "say": "QQQ needs to hold 675 today, then can grind higher"
+  },
+  {
+   "by": "2026-12-31",
+   "ticker": "NVDA",
+   "say": "NVDA probably crawls back to 200 by year end"
   }
  ]
 }
