@@ -1,16 +1,16 @@
 {
- "built": "2026-12-28T17:07",
- "through": "2026-12-24",
+ "built": "2026-12-29T04:50",
+ "through": "2026-12-28",
  "n": 119,
- "open": 27,
+ "open": 26,
  "unpriced": 0,
  "categories": [
   {
    "category": "level",
    "label": "Support / floor levels",
-   "rate": 0.5333333333333333,
-   "graded": 15,
-   "hits": 8,
+   "rate": 0.5625,
+   "graded": 16,
+   "hits": 9,
    "misses": 7
   },
   {
@@ -75,14 +75,14 @@
    "say": "Oracle's report should show balance-sheet improvement"
   },
   {
-   "by": "2026-12-28",
-   "ticker": "QQQ",
-   "say": "QQQ needs to hold 675 today, then can grind higher"
-  },
-  {
    "by": "2026-12-31",
    "ticker": "NVDA",
    "say": "NVDA probably crawls back to 200 by year end"
+  },
+  {
+   "by": "2026-12-31",
+   "ticker": "ANT",
+   "say": "ANT drops 10-20% from its first close; floor about 77.6"
   }
  ]
 }
