@@ -1,8 +1,8 @@
 {
- "built": "2026-12-31T03:49",
- "through": "2026-12-30",
+ "built": "2027-01-01T03:56",
+ "through": "2026-12-31",
  "n": 119,
- "open": 26,
+ "open": 24,
  "unpriced": 0,
  "categories": [
   {
@@ -16,10 +16,10 @@
   {
    "category": "target",
    "label": "Upside targets",
-   "rate": 0.1875,
-   "graded": 16,
+   "rate": 0.17647058823529413,
+   "graded": 17,
    "hits": 3,
-   "misses": 13
+   "misses": 14
   },
   {
    "category": "regime",
@@ -40,9 +40,9 @@
   {
    "category": "ticker",
    "label": "Single-name calls",
-   "rate": 0.74,
-   "graded": 25,
-   "hits": 18,
+   "rate": 0.75,
+   "graded": 26,
+   "hits": 19,
    "misses": 6
   },
   {
@@ -76,13 +76,13 @@
   },
   {
    "by": "2026-12-31",
-   "ticker": "NVDA",
-   "say": "NVDA probably crawls back to 200 by year end"
+   "ticker": "RKT",
+   "say": "RKT clearing 16 while the 10-year drops under 4.84 sets up a move to 18-20"
   },
   {
    "by": "2026-12-31",
-   "ticker": "ANT",
-   "say": "ANT drops 10-20% from its first close; floor about 77.6"
+   "ticker": "-",
+   "say": "Eli Lilly topping signals defensive money has finished rotating, which is constructive for risk"
   }
  ]
 }
